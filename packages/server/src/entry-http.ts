@@ -11,9 +11,21 @@ import {
   ensureTelemetryDeviceMid,
   getAppConfigDir,
   getManagedHostApiNetworkTransport,
+  getProviderProvisioningSource,
   migrateApplicationStorage,
   OffPeakTaskRepo,
 } from "@zcode/services/node";
+import { join } from "node:path";
+import { createSystemCredentialCipher } from "@zcode/shared/credential-security";
+import { IRemoteProjectService, IBroadcastService } from "@zcode/services";
+import {
+  createSshLoginVault,
+  createSshWorkspaceHost,
+  DeviceGrants,
+  createSshRouteStore,
+  createSshLineFactory,
+  resolveRemoteCdnBaseUrls,
+} from "./source-client/index.js";
 import { formatLogPrefix } from "@zcode/shared";
 import { resolveRuntimeZCodeEndpointOrigin } from "@zcode/shared/zcodeEndpoint";
 import {
@@ -92,7 +104,34 @@ async function main(): Promise<void> {
   // 不采用上游 3.16 的 createServerHostServices（它把 projectStorageHostId 设为
   // remote:server:<id>，导致任务/项目归到远端 host、发消息报 project.host-offline）。
   // fork 需要的服务开关照常透传。
+  // 虚拟组网部署直接接受用户填写的 SSH 目标，鉴权是能力启用条件。
+  const sshRoot = join(getAppConfigDir(), "ssh-workspace");
+  const sshRoutes = createSshRouteStore(join(sshRoot, "host-keys"));
+  let sshWorkspace: ReturnType<typeof createSshWorkspaceHost> | undefined;
   const services = createLocalServices({
+    ...(authToken
+      ? {
+          resolveProjectHostService: async (id: string) => {
+            if (!sshWorkspace) throw new Error("project.host-offline");
+            return sshWorkspace.project(id);
+          },
+          remoteProjectConnection: {
+            onMemberRemoved: async (member) => {
+              await sshWorkspace?.forgetMember(member);
+            },
+            connectHost: async (host) => {
+              if (!sshWorkspace) throw new Error("project.host-offline");
+              return sshWorkspace.connectHost(host);
+            },
+            readConnectionStates: async () => sshWorkspace?.states() ?? new Map(),
+          },
+          onProviderProvisioningSourceChanged: (trigger) => {
+            void sshWorkspace
+              ?.changed(trigger)
+              .catch(() => serverLogger.warn(undefined, "SSH provider synchronization failed"));
+          },
+        }
+      : {}),
     // 自部署没有 Electron 的 zcode-media 协议：注入 lease store 后，IMediaPreviewService
     // 走 local-url 分支并由本进程的 /api/media/preview 提供 Range 读取，
     // 不再因 8MB inline 上限拒绝大音视频。
@@ -124,11 +163,46 @@ async function main(): Promise<void> {
     ...(browserExecutor ? { browserControlExecutor: browserExecutor } : {}),
     // marketing-touch / Start Plan 权益查询都以 X-Device-Mid 为必填；缺它会让
     // marketing-touch.query 每次都抛 ZodError。这里把同一次启动期解析结果注入装配。
-    ...(telemetryDeviceMid
-      ? { agentTelemetry: { getDeviceMid: () => telemetryDeviceMid } }
-      : {}),
+    ...(telemetryDeviceMid ? { agentTelemetry: { getDeviceMid: () => telemetryDeviceMid } } : {}),
   });
 
+  if (authToken) {
+    const source = getProviderProvisioningSource(services);
+    if (!source) throw new Error("ssh.provisioning-unavailable");
+    const root = sshRoot;
+    const broadcast = services.get(IBroadcastService);
+    sshWorkspace = createSshWorkspaceHost({
+      routes: sshRoutes,
+      credentials: createSshLoginVault(
+        join(root, "logins"),
+        createSystemCredentialCipher({ filePath: join(getAppConfigDir(), "credentials.json") }),
+      ),
+      identityDirectory: join(root, "identities"),
+      grants: new DeviceGrants(join(root, "grants")),
+      source,
+      directory: services.get(IRemoteProjectService),
+      openLine: createSshLineFactory(
+        {
+          remoteCacheDir: join(root, "cache"),
+          remoteCdnBaseUrls: resolveRemoteCdnBaseUrls({
+            locale: Intl.DateTimeFormat().resolvedOptions().locale,
+            overrideBaseUrl: process.env.ZCODE_REMOTE_ASSET_CDN_BASE_URL,
+          }),
+        },
+        sshRoutes,
+        getManagedHostApiNetworkTransport(services),
+      ),
+      notify: () => {
+        void broadcast.send({ channel: "state:projects", payload: {} }).catch(() => {});
+      },
+    });
+    broadcast.onMessage((event) => {
+      if (event.channel === "state:projects")
+        void sshWorkspace
+          ?.checkMembers()
+          .catch(() => serverLogger.warn(undefined, "SSH membership check failed"));
+    });
+  }
   const automationSchedulerLogger = createServiceLogger("automation-scheduler");
   dispatchRuntime = createServerAutomationDispatchRuntime({
     services,
@@ -151,6 +225,7 @@ async function main(): Promise<void> {
 
   const server = createHttpServer(services, port, {
     serverId,
+    sshWorkspace,
     mediaPreviewLeaseStore,
     logExportService,
     virtualProjects: true,
@@ -192,6 +267,7 @@ async function main(): Promise<void> {
     void (async () => {
       // 先停调度轮询并释放本进程在途认领，避免下次启动等 CLAIM_STALE 才回收。
       await automationScheduler.dispose();
+      sshWorkspace?.dispose();
       dispatchRuntime?.dispose();
       await disposeServiceResourcesAndWait(services);
       await browserExecutor?.shutdown().catch(() => {});

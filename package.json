@@ -32,6 +32,8 @@
     "test:e2e:container:conversation": "bash scripts/test-desktop-e2e-container.sh conversation-session-verified",
     "test:e2e:container:plugins": "bash scripts/test-desktop-e2e-container.sh plugins-verified",
     "test:selfhost": "vitest run --config vitest.selfhost.config.ts",
+    "test:selfhost:ssh-provisioning": "node --import tsx --test scripts/test/selfhost-ssh-provisioning.mjs",
+    "test:selfhost:ssh-attachment": "node --import tsx --test scripts/test/selfhost-ssh-attachment.mjs",
     "test:selfhost:known-debt": "ZCODE_SELFHOST_KNOWN_DEBT=1 vitest run --config vitest.selfhost.config.ts --project selfhost-known-debt",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
     "publish:check": "node scripts/publication/check.mjs",

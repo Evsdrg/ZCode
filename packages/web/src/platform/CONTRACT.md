@@ -26,6 +26,8 @@ UI 侧一律读显式能力标志，**不得**用「可选方法是否存在」�
   桌面端由 Electron main 装到 Session，自部署由 server 在每个 Playwright Context 上
   设 `ignoreHTTPSErrors`。
 
+- `sshWorkspace`：只有普通自部署 Web、部署已鉴权时启用，无需预登记 SSH 目标。`remoteWorkspaceKinds` 限制向导只展示 SSH，`hostOwnsSshLogin` 表示重连时由 Host 取凭据。平台在远端回应后注册独立的 replayable attachment，绑定后更新同一 attachment 的目录身份；不接管项目、任务或设备授权的持久状态。
+
 ## `saveFile` 语义
 
 Web 端 `saveFile` 把字节交给浏览器下载：

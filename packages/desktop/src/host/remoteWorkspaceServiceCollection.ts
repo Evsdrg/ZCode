@@ -65,46 +65,8 @@ import {
   registerRemoteProviderProvisioningExecutor,
 } from "./remoteProviderProvisioningService.js";
 
-export const REMOTE_WORKSPACE_RPC_REGISTRATIONS = [
-  ["fileService", IFileService],
-  ["genUiService", IGenUiService],
-  ["mediaPreviewService", IMediaPreviewService],
-  ["gitService", IGitService],
-  ["gitCheckpointService", IGitCheckpointService],
-  ["systemService", ISystemService],
-  ["terminalService", ITerminalService],
-  ["settingService", ISettingService],
-  ["onboardingRecordService", IOnboardingRecordService],
-  ["credentialService", ICredentialService],
-  ["broadcastService", IBroadcastService],
-  ["zcodeTaskService", IZCodeTaskService],
-  ["zcodeAgentService", IZCodeAgentService],
-  ["zcodeSessionService", IZCodeSessionService],
-  ["conversationShareService", IConversationShareService],
-  ["botsService", IBotsService],
-  ["fileWatcherService", IFileWatcherService],
-  ["oauthService", IOAuthService],
-  ["providerSettingsService", IProviderSettingsService],
-  ["modelSelectionService", IModelSelectionService],
-  ["sourceServerWorkspaceService", ISourceServerWorkspaceService],
-  ["usageStatsService", IUsageStatsService],
-  ["codingPlanSubscriptionService", ICodingPlanSubscriptionService],
-  ["clientScenesService", IClientScenesService],
-  ["skillsService", ISkillsService],
-  ["skillSyncService", ISkillSyncService],
-  ["mcpSyncService", IMcpSyncService],
-  ["pluginSyncService", IPluginSyncService],
-  ["userConfigSyncService", IUserConfigSyncService],
-  ["pluginsService", IPluginsService],
-  ["pluginManagementService", IPluginManagementService],
-  ["subagentsService", ISubagentsService],
-  ["commandsService", ICommandsService],
-  ["hooksService", IHooksService],
-  ["memoryService", IMemoryService],
-  ["outputStyleService", IOutputStyleService],
-  ["settingsSyncService", ISettingsSyncService],
-  ["promptAttachmentTransferService", IPromptAttachmentTransferService],
-] as const satisfies readonly [keyof IServiceAccessor, ServiceDescriptor<unknown>][];
+import { REMOTE_WORKSPACE_RPC_REGISTRATIONS } from "@zcode/server/source-client";
+export { REMOTE_WORKSPACE_RPC_REGISTRATIONS };
 
 const conversationShareLog = createServiceLogger("conversation-share");
 

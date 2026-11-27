@@ -28,7 +28,13 @@ import type {
   SourceServerProbeResult,
   TransportContext,
 } from "@zcode/server/source-server";
-import type { WindowRemoteAssetDirs } from "./windowRemoteConnectionRegistry.js";
+interface WindowRemoteAssetDirs {
+  mockCdnDir?: string;
+  remoteCdnBaseUrl?: string;
+  remoteCdnBaseUrls?: string[];
+  remoteCacheDir?: string;
+  sourceServerArtifactPolicy?: import("@zcode/shared").SourceServerArtifactPolicy;
+}
 
 /** release 解析的调用方上下文：本机请求响应取消，本机下载按 `download` 阶段写进度（R3 §6.3）。 */
 export interface SourceServerReleaseResolveOptions extends Pick<

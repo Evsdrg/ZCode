@@ -88,6 +88,7 @@ import {
   prepareRemoteServerConnection,
   bindRemoteProjectIdentities,
   createRemoteIdentityRegistrationCache,
+  createSourceProjectBinder,
   getOffPeakRequestAuthBuilder,
   disposeServiceResources,
   disposeServiceResourcesAndWait,
@@ -186,7 +187,7 @@ import {
   settleCronRunTerminalOutcome,
   settleManualDispatchFailureBestEffort,
 } from "./cronRunLifecycle.js";
-import { connectServerRemote, type ServerRemoteConnection } from "./serverRemoteConnection.js";
+import { connectServerRemote, type ServerRemoteConnection } from "@zcode/server/source-client";
 import { bindBotGroupTaskScope } from "./botGroupTaskScope.js";
 import { createWindowHostAttachmentRegistry } from "./windowHostAttachmentRegistry.js";
 import {
@@ -218,7 +219,7 @@ import {
   createSourceServerManagementService,
   type SourceServerManagementService,
 } from "./sourceServerManagementService.js";
-import { resolveSourceServerReleaseAsset } from "./sourceServerReleaseResolver.js";
+import { resolveSourceServerReleaseAsset } from "@zcode/server/source-client";
 import { resolveAutomationSubmissionModelSelection } from "./automationModelSelection.js";
 import { createRemoteConnectionProgressContext } from "@zcode/server/remote/remoteConnectionProgressContext.js";
 import {
@@ -2305,7 +2306,7 @@ async function createWindowRemoteConnectionHandle(params: {
 // Registry 路径带 Host 目录的 legacy hint，Manager 路径不带；两者分开缓存，各自的首次登记请求保持不变。
 // 工作区打开（prepareWorkspaceIdentity）不走这里，打开时仍按 R3 §9.2 惰性合并旧变体。
 const registryProjectIdentityRegistrations = createRemoteIdentityRegistrationCache();
-const managerProjectIdentityRegistrations = createRemoteIdentityRegistrationCache();
+const bindManagerSourceProject = createSourceProjectBinder();
 
 const windowRemoteConnectionRegistry = createWindowRemoteConnectionRegistry<
   ServiceCollection,
@@ -4237,27 +4238,19 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
                   : undefined;
                 if (!connection || !source?.sourceServerId) throw new Error("project.host-offline");
                 const sourceServerId = source.sourceServerId;
-                return bindRemoteProjectIdentities(
+                return bindManagerSourceProject(
                   resolveServerProjectService({
                     connectionServices: connection.services,
                     serverId: sourceServerId,
                     virtualProjects: connection.serverInfo.capabilities.virtualProjects,
                     sourceServices: activeServices ?? undefined,
                   }),
+                  sourceServerId,
+                  connection.services,
                   (workspacePath) =>
-                    managerProjectIdentityRegistrations(
-                      connection.services,
+                    connection.services.sourceServerWorkspaceService.resolveWorkspace({
                       workspacePath,
-                      async () => {
-                        await connection.services.sourceServerWorkspaceService.resolveWorkspace({
-                          workspacePath,
-                        });
-                        return buildServerRemoteWorkspaceIdentity({
-                          serverId: sourceServerId,
-                          workspacePath,
-                        });
-                      },
-                    ),
+                    }),
                 );
               },
               parentPort,

@@ -49,6 +49,7 @@ export const serverRemoteInfoSchema = z.object({
     hostNative: z.literal(true).optional(),
     /** 自部署 server 提供日志导出接口（`/api/logs/export`）。 */
     logExport: z.literal(true).optional(),
+    sshWorkspace: z.literal(true).optional(),
     remoteConversationTelemetry: z.boolean().optional(),
   }),
 });
@@ -81,6 +82,7 @@ export const serverRemoteInfoOutputSchema = z
         hostNative: z.literal(true).optional(),
         /** 自部署 server 提供日志导出接口（`/api/logs/export`），浏览器可下载 zip。 */
         logExport: z.literal(true).optional(),
+        sshWorkspace: z.literal(true).optional(),
         remoteConversationTelemetry: z.boolean().optional(),
       })
       .strict(),

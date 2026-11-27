@@ -18,6 +18,7 @@ export interface WebSocketConnectionCloseEvent {
 interface WebSocketConnectionOptions {
   onClose?: (event: WebSocketConnectionCloseEvent) => void;
   onOpenSocket?: (socket: WebSocket) => void;
+  signal?: AbortSignal;
   /** 仅自部署 server 主连接开启：暴露 webRemoteControlRelayService 代理。 */
   webRemoteControlRelay?: boolean;
   /** 自部署 server 注册了 host-native 服务时开启对应代理。 */
@@ -70,6 +71,10 @@ export function connectViaWebSocket(
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     let settled = false;
+    const stop = () => ws.close();
+    if (options?.signal?.aborted) stop();
+    else options?.signal?.addEventListener("abort", stop, { once: true });
+    const connection = new AbortController();
 
     ws.addEventListener("error", () => {
       if (!settled) {
@@ -77,6 +82,8 @@ export function connectViaWebSocket(
       }
     });
     ws.addEventListener("close", (event) => {
+      options?.signal?.removeEventListener("abort", stop);
+      connection.abort();
       options?.onClose?.({
         code: event.code,
         reason: event.reason,
@@ -100,6 +107,7 @@ export function connectViaWebSocket(
       const socket = wrapBrowserWebSocket(ws);
       resolve(
         connectViaProtocol(new SocketProtocol(socket), {
+          signal: connection.signal,
           webRemoteControlRelay: options?.webRemoteControlRelay,
           hostNative: options?.hostNative,
         }),

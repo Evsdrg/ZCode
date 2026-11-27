@@ -817,6 +817,10 @@ export interface IPlatformService {
 
   /** 当前平台的文件选择框是否能返回 agent 可访问的本地绝对路径 */
   canSelectFilePath?: boolean;
+  /** 宿主显式限制新建远程线路类型；缺省保持桌面原生探测。 */
+  remoteWorkspaceKinds?: readonly RemoteTarget["kind"][];
+  /** SSH 重连时由 Host 在固定线路上解析既有成员的登录凭据，不经 Renderer。 */
+  hostOwnsSshLogin?: boolean;
 
   /**
    * 是否具备「托管浏览器证书策略」配置能力。

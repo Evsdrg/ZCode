@@ -120,7 +120,6 @@ import { createClientFlowControl } from "./clientFlowControl.js";
 type RootServices = Parameters<typeof Root>[0]["services"];
 type ServiceMethod = (...args: any[]) => unknown;
 
-
 function logWebRemoteControlTaskReadFailure(
   error: unknown,
   context: { taskId: string; workspaceKey: string },
@@ -255,6 +254,7 @@ interface WebBootstrapResult {
   hostNative?: boolean;
   /** 宿主是否提供日志导出接口（server-info.capabilities.logExport）。 */
   logExport?: boolean;
+  sshWorkspace?: boolean;
 }
 
 type WebRemoteControlWorkspaceListUpdateListener = (
@@ -489,6 +489,9 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
         ? { hostPlatform: serverInfo.hostPlatform }
         : {}),
       ...(serverInfo.capabilities?.hostNative === true ? { hostNative: true } : {}),
+      ...(serverInfo.authRequired && serverInfo.capabilities?.sshWorkspace === true
+        ? { sshWorkspace: true }
+        : {}),
       ...(serverInfo.capabilities?.logExport === true ? { logExport: true } : {}),
     };
   } catch {
@@ -1956,6 +1959,7 @@ async function bootstrapWebApp() {
       ...(services.hostNativeAvailable && services.hostNativeService
         ? { hostNativeService: services.hostNativeService }
         : {}),
+      sshWorkspace: bootstrap.sshWorkspace,
       ...(bootstrap.logExport === true ? { logExport: true } : {}),
     });
     document.title = "ZCode - Web + Server";
@@ -1977,7 +1981,7 @@ async function bootstrapWebApp() {
             hostPlatform={bootstrap.hostPlatform}
             preferDirectoryBrowser
             supportsEmbeddedBrowser={false}
-            allowRemoteWorkspace={false}
+            allowRemoteWorkspace={bootstrap.sshWorkspace === true}
           />
         </ZCodeIntlProvider>
       </AppErrorBoundary>,

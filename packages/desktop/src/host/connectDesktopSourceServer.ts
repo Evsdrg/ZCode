@@ -4,7 +4,7 @@ import {
   connectServerRemoteOverDuplex,
   type ServerRemoteConnection,
   type ServerRemoteDuplexConnectionOptions,
-} from "./serverRemoteConnection.js";
+} from "@zcode/server/source-client";
 import { createWindowTopicResourceRelay } from "./windowTopicResourceRelay.js";
 
 /** Desktop 私有回查与设置初始化跟随物理 Source 连接，每次重连重新建立。 */

@@ -4,7 +4,7 @@
  */
 export const webPlatformModule = {
   id: "web-platform",
-  requires: ["shared", "ui", "web"],
+  requires: ["client", "shared", "ui", "web"],
   provides: ["web-platform"],
   publicEntrypoints: ["index.ts", "contract.ts"],
 } as const;

@@ -24,7 +24,7 @@ export {
   mapRelayStateToStatusKind,
   projectRelayStatusToWebRemoteControlStatus,
 } from "@zcode/services";
-export { ConfirmDialogHost } from "./ConfirmDialog.js";
+export { ConfirmDialogHost, confirmSshDeviceSync } from "./ConfirmDialog.js";
 export { Terminal } from "./Terminal.js";
 export { GitGraphPane } from "./git-graph/GitGraphPane.js";
 export { layoutGitGraph } from "./git-graph/layout.js";
@@ -49,6 +49,7 @@ export {
   getRemoteWorkspaceSession,
   registerBaseWorkspaceServices,
   registerRemoteWorkspaceSession,
+  bindLiveRemoteWorkspaceSession,
   unbindRemoteWorkspacePath,
   unregisterRemoteWorkspaceSession,
   useRemoteWorkspaceSessionStore,

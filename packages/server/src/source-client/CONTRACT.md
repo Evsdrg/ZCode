@@ -1,0 +1,5 @@
+# Source Server RPC client
+
+Host-only Node transport; never include this module in a browser bundle. Desktop connections negotiate a trusted-host ticket and use `/ws/host`. An authenticated browser attachment uses a separate connection to `/ws`, requires an expected Source identity, and does not request or receive host privileges. The caller owns the SSH connection; disposing the returned handle releases only this attachment.
+
+An authenticated self-hosted deployment accepts user-supplied SSH targets without an administrator route allowlist. The Host records the first observed SSH host key per host/port before authentication, rejects later changes, and verifies Source ID and version compatibility before requesting host privileges. The trusted connection exists only inside the Host: confirmation is per host key, login, Source identity and membership generation; initial Provider Provisioning must succeed before any replayable workspace is opened. Disposal invalidates confirmations, subscriptions and dependent attachments. No HTTP or RPC endpoint exposes a provisioning envelope.

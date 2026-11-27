@@ -1,6 +1,7 @@
 /* eslint-disable max-lines -- SSH backend 集中维护连接、exec、SFTP 上传和 fallback 进度链路；集中维护以避免拆分引入远端连接回归。 */
 import { Client as SSHClient } from "ssh2";
 import type { ConnectConfig } from "ssh2";
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Duplex } from "node:stream";
 import { posix } from "node:path";
@@ -49,6 +50,10 @@ export interface SSHBackendOptions {
   privateKeyPassphrase?: string;
   password?: string;
   agent?: string;
+  /** OpenSSH SHA256 fingerprint obtained from a trusted source, not from this handshake. */
+  expectedHostKeySha256?: string;
+  /** Host-owned first-use key policy; completes before SSH authentication starts. */
+  verifyHostKey?: (fingerprint: string) => Promise<void>;
 }
 
 type SSHUploadFailureKind = "sftp-session" | "sftp-write" | "local-read" | "aborted";
@@ -104,6 +109,7 @@ export class SSHBackend implements IRemoteBackend {
   private disconnectReported = false;
   /** 本次连接尝试中 keyboard-interactive 提示明确要求动态口令；每次 connect 前清零，只用于认证失败的分类。 */
   private additionalVerificationPrompted = false;
+  private hostVerificationError: unknown;
   /** 在途连接尝试的失败出口；dispose 用它让等待中的 ensureConnected 立即结束。 */
   private failPendingConnect: ((error: Error) => void) | undefined;
   private readonly disconnectEmitter = new Emitter<RemoteDisconnectEvent>();
@@ -116,7 +122,7 @@ export class SSHBackend implements IRemoteBackend {
       return;
     }
     // 先读取 connected：reportDisconnect 会把它清零，而 ready 后的 client-timeout 只来自 Keepalive。
-    const normalizedError = normalizeSSHConnectError(error, {
+    const normalizedError = normalizeSSHConnectError(this.hostVerificationError ?? error, {
       established: this.connected,
       additionalVerificationPrompted: this.additionalVerificationPrompted,
     });
@@ -149,6 +155,30 @@ export class SSHBackend implements IRemoteBackend {
       password: options.password,
       agent: options.agent,
     });
+    const expected = options.expectedHostKeySha256;
+    if (expected !== undefined && !/^SHA256:[A-Za-z0-9+/]{43}$/u.test(expected))
+      throw new Error("Invalid SSH host key fingerprint");
+    if (expected !== undefined || options.verifyHostKey) {
+      // 首次公钥由 Host 记录；验证回调完成前 ssh2 不会发送密码或开始用户认证。
+      this.config.hostVerifier = (key: Buffer, verify: (allowed: boolean) => void) => {
+        const actual = `SHA256:${createHash("sha256").update(key).digest("base64").replace(/=+$/u, "")}`;
+        if (expected !== undefined && actual !== expected) {
+          verify(false);
+          return;
+        }
+        if (!options.verifyHostKey) {
+          verify(true);
+          return;
+        }
+        void options.verifyHostKey(actual).then(
+          () => verify(!this.disposed),
+          (error: unknown) => {
+            this.hostVerificationError = error;
+            verify(false);
+          },
+        );
+      };
+    }
     if (resolveZCodeRuntimeEnv(process.env) === "development") {
       this.config.debug = (message: string) => {
         // SSH ready 超时只暴露 client-timeout 时无法判断卡在 TCP、协商还是认证。
@@ -203,9 +233,10 @@ export class SSHBackend implements IRemoteBackend {
       const handleConnectError = (error: unknown) => {
         settle();
         reject(
-          normalizeSSHConnectError(error, {
-            additionalVerificationPrompted: this.additionalVerificationPrompted,
-          }),
+          this.hostVerificationError ??
+            normalizeSSHConnectError(error, {
+              additionalVerificationPrompted: this.additionalVerificationPrompted,
+            }),
         );
       };
       // Bug 原因：ssh2 收到服务端 banner 后，若认证完成前 dispose 调用 end() 关闭连接，ssh2 既不发
@@ -221,6 +252,7 @@ export class SSHBackend implements IRemoteBackend {
       this.client.once("ready", handleReady);
       this.client.once("error", handleConnectError);
       this.additionalVerificationPrompted = false;
+      this.hostVerificationError = undefined;
       this.client.connect(this.config);
     });
   }

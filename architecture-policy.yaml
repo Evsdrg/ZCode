@@ -1364,12 +1364,21 @@ modules:
       ui: .
     owner: file-preview
 
+  - id: source-client
+    roots: [packages/server/src/source-client]
+    managed: true
+    requires: [client, credential-security, rpc, server, services, shared]
+    publicEntrypoints: [packages/server/src/source-client/index.ts, packages/server/src/source-client/contract.ts]
+    layers: {adapters: .}
+    owner: server
+
   # web-platform：由 architecture:adopt 登记
   - id: web-platform
     roots:
       - packages/web/src/platform
     managed: true
     requires:
+      - client
       - shared
       - ui
       - web

@@ -1462,6 +1462,7 @@ export function useRemoteWorkspaceHistory({
           },
           options: {
             ...options,
+            hostOwnsSshLogin: platform.hostOwnsSshLogin,
             requestId,
           },
         });
@@ -1493,6 +1494,7 @@ export function useRemoteWorkspaceHistory({
       resetLogsForWorkspaceKey,
       services.credentialService,
       services.settingService,
+      platform.hostOwnsSshLogin,
       bindRemoteWorkspaceScope,
       tabStoreApi,
       intl,

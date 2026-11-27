@@ -90,6 +90,7 @@ export interface SshReconnectCredentials {
 export interface ReconnectRemoteWorkspaceOptions {
   /** 用户原地重连先检查已有凭据，缺失交接向导；自动恢复保留 Host admission。 */
   requireStoredCredentials?: boolean;
+  hostOwnsSshLogin?: boolean;
   activateWorkspaceAfterReconnect?: boolean;
   showErrorToast?: boolean;
   requestId?: string;
@@ -219,19 +220,25 @@ export async function reconnectRemoteWorkspaceHistoryEntry({
     // 根因：原项目重连只取 Profile 的新凭据，却继续用 session 的旧地址，
     // 编辑线路后会连回旧端口并被 Host 注册成第二条 Profile。目标与凭据须来自同一份配置。
     const targetSnapshot = resolveSshReconnectSnapshot({ sessionEntry, settings });
-    const sshCredentials = options?.sshCredentialsOverride ?? {
-      password:
-        targetSnapshot.kind === "ssh" && targetSnapshot.passwordCredentialKey
-          ? await loadUsableProfileCredential(loadCredential, targetSnapshot.passwordCredentialKey)
-          : null,
-      privateKeyPassphrase:
-        targetSnapshot.kind === "ssh" && targetSnapshot.privateKeyPassphraseCredentialKey
-          ? await loadUsableProfileCredential(
-              loadCredential,
-              targetSnapshot.privateKeyPassphraseCredentialKey,
-            )
-          : null,
-    };
+    // Host 托管的 SSH 凭据不能在页面预读；否则重连请求尚未到达 Host 就被误报缺少密码。
+    const sshCredentials = options?.hostOwnsSshLogin
+      ? { password: null, privateKeyPassphrase: null }
+      : (options?.sshCredentialsOverride ?? {
+          password:
+            targetSnapshot.kind === "ssh" && targetSnapshot.passwordCredentialKey
+              ? await loadUsableProfileCredential(
+                  loadCredential,
+                  targetSnapshot.passwordCredentialKey,
+                )
+              : null,
+          privateKeyPassphrase:
+            targetSnapshot.kind === "ssh" && targetSnapshot.privateKeyPassphraseCredentialKey
+              ? await loadUsableProfileCredential(
+                  loadCredential,
+                  targetSnapshot.privateKeyPassphraseCredentialKey,
+                )
+              : null,
+        });
     const token =
       sessionEntry.target.kind === "server" && sessionEntry.target.tokenCredentialKey
         ? await loadCredential(sessionEntry.target.tokenCredentialKey)
@@ -240,7 +247,11 @@ export async function reconnectRemoteWorkspaceHistoryEntry({
       ...sshCredentials,
       token,
     });
-    if (options?.requireStoredCredentials && reconnectTarget.kind === "ssh") {
+    if (
+      !options?.hostOwnsSshLogin &&
+      options?.requireStoredCredentials &&
+      reconnectTarget.kind === "ssh"
+    ) {
       const expectsPassphrase =
         targetSnapshot.kind === "ssh" && targetSnapshot.privateKeyPassphraseCredentialKey;
       if (

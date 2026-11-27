@@ -10,7 +10,10 @@ import {
   type IServerChannel,
 } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
+import { createSourceProjectBinder } from "@zcode/services/node";
 import {
+  evaluateSourceServerCompatibility,
+  ZCODE_COMPATIBILITY_MANIFEST,
   ZCODE_RPC_HOST_CAPABILITY_HEADER,
   TOPIC_RESOURCE_RELAY_CHANNEL,
   serverRemoteHostCapabilitySchema,
@@ -24,6 +27,23 @@ import {
   requestJsonOverDuplex,
   type ServerRemoteDuplexFactory,
 } from "./serverRemoteDuplexTransport.js";
+
+const bindSourceProject = createSourceProjectBinder();
+function replayableProjectServices(
+  services: IServiceAccessor,
+  sourceServerId: string,
+): IServiceAccessor {
+  if (!services.projectService) throw new Error("Source project service unavailable");
+  return {
+    ...services,
+    projectService: bindSourceProject(
+      services.projectService,
+      sourceServerId,
+      services,
+      (workspacePath) => services.sourceServerWorkspaceService.resolveWorkspace({ workspacePath }),
+    ),
+  };
+}
 
 export interface ServerRemoteEndpoints {
   infoUrl: string;
@@ -47,6 +67,8 @@ export interface ServerRemoteConnectionOptions {
 }
 
 export interface ServerRemoteDuplexConnectionOptions {
+  /** 由连接所有者给出；必须在申请 Host capability 之前核实。 */
+  expectedSourceServerId?: string;
   topicResourceChannel?: IServerChannel;
   ingressToken: string;
   createConnection: ServerRemoteDuplexFactory;
@@ -359,6 +381,27 @@ export async function connectServerRemote(
 export async function connectServerRemoteOverDuplex(
   options: ServerRemoteDuplexConnectionOptions,
 ): Promise<ServerRemoteConnection> {
+  return connectOverDuplex(options, "host");
+}
+
+export type ReplayableSourceOptions = Pick<
+  ServerRemoteDuplexConnectionOptions,
+  "ingressToken" | "createConnection" | "onClose"
+> & { expectedSourceServerId: string };
+
+/** Browser attachment: verify the existing Source, never acquire a trusted-host ticket. */
+export function connectReplayableSourceOverDuplex(
+  options: ReplayableSourceOptions,
+): Promise<ServerRemoteConnection> {
+  if (!options.expectedSourceServerId.trim()) throw new Error("Missing Source Server identity");
+  return connectOverDuplex(options, "workspace");
+}
+
+async function connectOverDuplex(
+  options: ServerRemoteDuplexConnectionOptions,
+  role: "host" | "workspace",
+): Promise<ServerRemoteConnection> {
+  const { expectedSourceServerId } = options;
   const ingressToken = options.ingressToken.trim();
   if (!ingressToken) throw new Error("Source Server ingress token is required");
   const endpoints = resolveServerRemoteEndpoints("http://source-server.invalid");
@@ -377,24 +420,43 @@ export async function connectServerRemoteOverDuplex(
     }
     const serverInfo = serverRemoteInfoSchema.safeParse(infoResponse.body);
     if (!serverInfo.success) throw new Error("Server info response is invalid");
-    const capabilityResponse = await requestJsonOverDuplex<unknown>({
-      url: endpoints.hostCapabilityUrl,
-      method: "POST",
-      headers: authorization,
-      createConnection: options.createConnection,
-      agent,
-    });
-    if (capabilityResponse.status < 200 || capabilityResponse.status >= 300) {
-      throw new Error(`Host capability request failed: ${capabilityResponse.status}`);
+    if (
+      expectedSourceServerId !== undefined &&
+      (serverInfo.data.serverId !== expectedSourceServerId || !serverInfo.data.authRequired)
+    ) {
+      throw new Error("Source Server identity or authentication mismatch");
     }
-    const capability = serverRemoteHostCapabilitySchema.safeParse(capabilityResponse.body);
-    if (!capability.success) throw new Error("Host capability response is invalid");
+    if (expectedSourceServerId !== undefined && !serverInfo.data.capabilities.virtualProjects) {
+      throw new Error("Source Server does not support project creation");
+    }
+    if (
+      expectedSourceServerId !== undefined &&
+      (!serverInfo.data.compatibility ||
+        !evaluateSourceServerCompatibility(
+          ZCODE_COMPATIBILITY_MANIFEST,
+          serverInfo.data.compatibility,
+        ).compatible)
+    )
+      throw new Error("ssh.source-version-incompatible");
+    const headers: Record<string, string> = { ...authorization };
+    if (role === "host") {
+      const capabilityResponse = await requestJsonOverDuplex<unknown>({
+        url: endpoints.hostCapabilityUrl,
+        method: "POST",
+        headers: authorization,
+        createConnection: options.createConnection,
+        agent,
+      });
+      if (capabilityResponse.status < 200 || capabilityResponse.status >= 300) {
+        throw new Error(`Host capability request failed: ${capabilityResponse.status}`);
+      }
+      const capability = serverRemoteHostCapabilitySchema.safeParse(capabilityResponse.body);
+      if (!capability.success) throw new Error("Host capability response is invalid");
+      headers[ZCODE_RPC_HOST_CAPABILITY_HEADER] = capability.data.capability;
+    }
     const socket = await connectWebSocketOverDuplex({
-      url: endpoints.hostWsUrl,
-      headers: {
-        ...authorization,
-        [ZCODE_RPC_HOST_CAPABILITY_HEADER]: capability.data.capability,
-      },
+      url: role === "host" ? endpoints.hostWsUrl : endpoints.wsUrl,
+      headers,
       createConnection: options.createConnection,
       agent,
       onSocketCreated: (webSocket) => {
@@ -408,7 +470,10 @@ export async function connectServerRemoteOverDuplex(
     if (!rpc) throw new Error("Source Server RPC protocol was not initialized");
     return {
       serverInfo: serverInfo.data,
-      services: rpc.services,
+      services:
+        role === "workspace"
+          ? replayableProjectServices(rpc.services, serverInfo.data.serverId)
+          : rpc.services,
       dispose() {
         rpc?.dispose();
         socket.terminate();

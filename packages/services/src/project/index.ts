@@ -1,4 +1,4 @@
-import type { FileEntry } from "@zcode/shared";
+import { buildServerRemoteWorkspaceIdentity, type FileEntry } from "@zcode/shared";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
@@ -349,6 +349,23 @@ export function createProjectService(options: {
     },
   };
   return service;
+}
+
+/** 已识别 Source 的项目路由。按物理连接缓存，重连后不能沿用旧 Core 的目录登记。 */
+export function createSourceProjectBinder() {
+  const registrations = createRemoteIdentityRegistrationCache();
+  return (
+    project: IProjectService,
+    sourceId: string,
+    physicalOwner: object,
+    register: (path: string) => Promise<unknown>,
+  ) =>
+    bindRemoteProjectIdentities(project, (workspacePath) =>
+      registrations(physicalOwner, workspacePath, async () => {
+        await register(workspacePath);
+        return buildServerRemoteWorkspaceIdentity({ serverId: sourceId, workspacePath });
+      }),
+    );
 }
 
 /** 对外树使用 attachment 已登记的稳定身份；实际 cwd 与远端 canonical key 不改写。 */

@@ -1,6 +1,11 @@
 import { requestSecurityMessagesEnUS } from "@/request-security-edition/messages.js";
 /** English translations */
 const enUS: Record<string, string> = {
+  "remote.sshSync.title":
+    "Allow model settings and account credentials to sync to this SSH device?",
+  "remote.sshSync.description":
+    "Your personal model configuration and supported account credentials will be sent to this device and may replace its existing settings. Later configuration or sign-in changes also sync while connected. Only allow this for a device and account you trust.",
+  "remote.sshSync.allow": "Allow sync",
   "plugin.discovery.installAndEnable": "Install and enable in this workspace",
   "plugin.discovery.enableInWorkspace": "Enable in this workspace",
   "plugin.discovery.workspaceInstall":
@@ -8888,10 +8893,12 @@ const enUS: Record<string, string> = {
   "settings.computerUse.linuxAccess.failure.graphicalSessionUnavailable":
     "There is no active graphical session. Computer Use requires a desktop login before access can be granted.",
   "settings.computerUse.linuxAccess.failure.denied": "Access was denied. You can retry later.",
-  "settings.computerUse.linuxAccess.failure.timeout": "Timed out waiting for access. You can retry later.",
+  "settings.computerUse.linuxAccess.failure.timeout":
+    "Timed out waiting for access. You can retry later.",
   "settings.computerUse.linuxAccess.failure.helperUnreachable":
     "Could not reach the Computer Use Helper. Please try again later.",
-  "settings.computerUse.linuxAccess.failure.unknown": "Access was not granted. You can retry later.",
+  "settings.computerUse.linuxAccess.failure.unknown":
+    "Access was not granted. You can retry later.",
   "settings.computerUse.linuxAccess.failure.withDetail": "{message} (details: {detail})",
   "settings.computerUse.pluginDisabledHint":
     "The Computer Use plugin is not enabled. Enable it in Plugins to use Computer Use.",

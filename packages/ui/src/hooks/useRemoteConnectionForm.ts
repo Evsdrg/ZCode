@@ -97,13 +97,20 @@ export function useRemoteConnectionForm({
     platform.isLocalDevelopmentRuntime === true || import.meta.env.DEV === true;
 
   const availableKinds = useMemo(
-    () => buildAvailableKinds({ isWindowsDesktop, isLocalDevelopmentRuntime }),
-    [isLocalDevelopmentRuntime, isWindowsDesktop],
+    () =>
+      buildAvailableKinds({ isWindowsDesktop, isLocalDevelopmentRuntime }).filter(
+        (kind) => !platform.remoteWorkspaceKinds || platform.remoteWorkspaceKinds.includes(kind),
+      ),
+    [isLocalDevelopmentRuntime, isWindowsDesktop, platform.remoteWorkspaceKinds],
   );
 
-  const resetAssetInstallModeForNewFlow = useEffectEvent(() => {
-    // 打开不一定代表新建：收起恢复必须保留当前线路的下载选择。
-    if (!preserveDraftOnOpen) setAssetInstallMode(DEFAULT_REMOTE_ASSET_INSTALL_MODE);
+  const resetDraftFieldsOnOpen = useEffectEvent(() => {
+    // 收起恢复保留整条线路草稿；该标志本身变化不应触发连接表单重新初始化。
+    if (preserveDraftOnOpen) return;
+    setAssetInstallMode(DEFAULT_REMOTE_ASSET_INSTALL_MODE);
+    setSelectedSshConfigAlias(null);
+    if (preferredKind && availableKinds.includes(preferredKind)) setKind(preferredKind);
+    if (preferredWslDistro !== undefined) setWslDistro(preferredWslDistro);
   });
 
   useEffect(() => {
@@ -124,11 +131,10 @@ export function useRemoteConnectionForm({
 
     // 产品决策：资源下载方式只属于当前 SSH 线路，不再形成全局或“上次选择”偏好。
     // 弹窗常驻挂载，只有新流程恢复默认值；收起后的同一线路继续使用当前选择。
-    resetAssetInstallModeForNewFlow();
+    resetDraftFieldsOnOpen();
     setSshConfigAliasesLoading(false);
     setSshConfigAliasesLoaded(false);
     setSshConfigAliasesError("");
-    if (!preserveDraftOnOpen) setSelectedSshConfigAlias(null);
     setWslOptionsLoaded(false);
     setWslOptionsLoading(false);
     setWslOptionsError("");
@@ -138,12 +144,6 @@ export function useRemoteConnectionForm({
     setDockerOptionsLoading(false);
     setDockerOptionsError("");
     setDockerContainers([]);
-    if (!preserveDraftOnOpen && preferredKind && availableKinds.includes(preferredKind)) {
-      setKind(preferredKind);
-    }
-    if (!preserveDraftOnOpen && preferredWslDistro !== undefined) {
-      setWslDistro(preferredWslDistro);
-    }
   }, [availableKinds, open, preferredKind, preferredWslDistro]);
 
   const refreshDockerContainers = useCallback(

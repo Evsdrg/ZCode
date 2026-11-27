@@ -160,6 +160,21 @@ export function registerRemoteWorkspaceSession(session: RemoteWorkspaceSession):
   useRemoteWorkspaceSessionStore.getState().registerSession(session);
 }
 
+/** 同一 Web attachment 的绑定 ACK 只更新 scope，不是换代，不应释放正在使用的传输。 */
+export function bindLiveRemoteWorkspaceSession(
+  session: RemoteWorkspaceSession,
+  scope: Required<Pick<RemoteWorkspaceSession, "workspaceIdentity" | "workspacePath">> &
+    Pick<RemoteWorkspaceSession, "workspacePurpose">,
+): void {
+  const state = useRemoteWorkspaceSessionStore.getState();
+  if (
+    state.sessionsById[session.sessionId] !== session ||
+    (session.workspaceIdentity && session.workspaceIdentity !== scope.workspaceIdentity)
+  )
+    throw new Error("ssh.stale-binding");
+  state.registerSession({ ...session, ...scope });
+}
+
 export function registerBaseWorkspaceServices(services: IServiceAccessor): void {
   useRemoteWorkspaceSessionStore.getState().registerBaseServices(services);
 }

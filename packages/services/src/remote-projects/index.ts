@@ -94,6 +94,7 @@ export function createRemoteProjectService(options: {
       >
     >
   >;
+  onMemberRemoved?(membershipId: string): Promise<void>;
   afterChange?(): Promise<void> | void;
   now?: () => number;
 }): IRemoteProjectService {
@@ -263,10 +264,21 @@ export function createRemoteProjectService(options: {
         // 本机移除连接不能把权威项目级联删除；迁移后的本机表不应含远端权威项目。
         if (db.prepare("SELECT 1 FROM projects WHERE host_id=? LIMIT 1").get(id))
           throw new Error("remote-project.authoritative-host");
+        const membership = db
+          .prepare("SELECT membership_id FROM hosts WHERE host_id=?")
+          .get(id)?.membership_id;
         db.prepare("DELETE FROM remote_project_entries WHERE host_id=?").run(id);
-        return db.prepare("DELETE FROM hosts WHERE host_id=?").run(id).changes;
+        const deleted = db.prepare("DELETE FROM hosts WHERE host_id=?").run(id).changes;
+        return { deleted, membership };
       });
-      if (affected) await changed();
+      if (affected.deleted) {
+        try {
+          if (typeof affected.membership === "string")
+            await options.onMemberRemoved?.(affected.membership);
+        } finally {
+          await changed();
+        }
+      }
     },
     async addEntry(input) {
       requireRemote(input.hostId);

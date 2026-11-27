@@ -17,7 +17,10 @@ import {
   projectRelayStatusToWebRemoteControlStatus,
 } from "@zcode/ui";
 import { resolveWebCommunityUrl, resolveWebHelpConfig } from "#src/communityUrl.js";
-import { createWebTaskNotificationState, showWebTaskNotification } from "#src/webTaskNotification.js";
+import {
+  createWebTaskNotificationState,
+  showWebTaskNotification,
+} from "#src/webTaskNotification.js";
 import type {
   RelayStatusSource,
   WebHostNativeService,
@@ -26,6 +29,7 @@ import type {
   WebRemoteControlPlatformProxy,
 } from "#src/platform/contract.js";
 import { saveBrowserFile } from "#src/platform/saveBrowserFile.js";
+import { createSshWorkspacePlatform } from "./sshWorkspace.js";
 import { exportLogsInBrowser } from "#src/platform/exportLogs.js";
 
 export type {
@@ -122,6 +126,7 @@ export function createWebPlatform(options?: {
    * 桌面端不传——它走 Electron IPC，使用自己 main 进程的实现。
    */
   logExport?: boolean;
+  sshWorkspace?: boolean;
 }): IPlatformService {
   const platformProxy = options?.externalWebRemoteControlProxy;
   const relayStatusSource = options?.relayStatusSource;
@@ -143,9 +148,7 @@ export function createWebPlatform(options?: {
     canOpenLocalFiles: canOpenHostNativeFiles,
     // 自部署托管浏览器在 UI 侧能否配证书策略：server 注册了托管浏览器维护服务（clearAllData）
     // 即说明存在托管浏览器。手机远控/无托管浏览器形态不声明，设置项不展示。
-    ...(managedBrowserMaintenance
-      ? { canConfigureManagedBrowserCertificates: true }
-      : {}),
+    ...(managedBrowserMaintenance ? { canConfigureManagedBrowserCertificates: true } : {}),
     // 自部署：server 就是宿主机，`settingService.getUserInstructions/saveUserInstructions`
     // 由 server 真实实现并注册到 RPC，写入的就是 server 所在机器的 `~/.zcode/AGENTS.md`，
     // 与桌面端语义一致。手机远控不声明——其 base services 可能归属远程 Source。
@@ -246,6 +249,13 @@ export function createWebPlatform(options?: {
       );
     },
     disposeRemoteSession: () => Promise.resolve(),
+    ...(options?.sshWorkspace && !platformProxy
+      ? {
+          hostOwnsSshLogin: true,
+          remoteWorkspaceKinds: ["ssh" as const],
+          ...createSshWorkspacePlatform(),
+        }
+      : {}),
     isDockerAvailable: () =>
       platformProxy
         ? platformProxy.requestPlatformMethod("isDockerAvailable")

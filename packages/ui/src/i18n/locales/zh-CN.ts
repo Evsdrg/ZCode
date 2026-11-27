@@ -1,6 +1,10 @@
 import { requestSecurityMessagesZhCN } from "@/request-security-edition/messages.js";
 /** 中文翻译 */
 const zhCN: Record<string, string> = {
+  "remote.sshSync.title": "允许向这台 SSH 设备同步模型配置和账号凭据？",
+  "remote.sshSync.description":
+    "目标机将收到个人模型配置和受支持的账号凭据，并可能覆盖已有配置。连接期间，后续配置或登录状态变化也会同步。仅在你信任下列设备和账号时允许。",
+  "remote.sshSync.allow": "允许同步",
   "plugin.discovery.installAndEnable": "安装并在当前工作区启用",
   "plugin.discovery.enableInWorkspace": "在当前工作区启用",
   "plugin.discovery.workspaceInstall":

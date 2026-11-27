@@ -117,14 +117,8 @@ export {
   type ProcessResourceSampler,
 } from "./process/processResourceSampler.js";
 export { createMediaPreviewService } from "./media-preview/mediaPreview.js";
-export {
-  createLogExportService,
-  removeLogExportArtifact,
-} from "./log-export/logExportService.js";
-export type {
-  LogExportResult,
-  LogExportService,
-} from "./log-export/logExportService.js";
+export { createLogExportService, removeLogExportArtifact } from "./log-export/logExportService.js";
+export type { LogExportResult, LogExportService } from "./log-export/logExportService.js";
 export {
   exportLogs as exportLogsArchive,
   createFeedbackLogArchiveFromExportLogs,
@@ -1483,7 +1477,7 @@ export function createLocalServices(options: {
   resolveBotProjectConnection?: (hostId: string) => BotProjectConnection | undefined;
   remoteProjectConnection?: Pick<
     Parameters<typeof createRemoteProjectService>[0],
-    "connectHost" | "readConnectionStates"
+    "connectHost" | "readConnectionStates" | "onMemberRemoved"
   >;
   cuaProductMcpServerResolver?: CuaProductMcpServerResolver;
   agentTelemetry?: {
@@ -2252,9 +2246,7 @@ export function createLocalServices(options: {
       // portal 抓屏/注入）。权限语义映射：accessibility=AT-SPI（能读树即 granted）；
       // screen_recording=xdg-desktop-portal 的 ScreenCast 授权（阶段 4 接 portal 前如实报 denied）。
       if (process.platform === "linux") {
-        const linuxContext = workspacePath
-          ? { workspacePath, workspaceIdentity }
-          : undefined;
+        const linuxContext = workspacePath ? { workspacePath, workspaceIdentity } : undefined;
         if (
           !shouldUseCuaPermissionService({
             cuaEnabled: isCuaEnabledForContext(linuxContext),
@@ -2501,9 +2493,8 @@ export function createLocalServices(options: {
         return { ok: false, reason: "Linux CUA Helper could not be started." };
       }
       try {
-        const { requestLinuxCuaAccess } = await import(
-          "./cua-permission-broker/linuxCuaPermissionStatus.js"
-        );
+        const { requestLinuxCuaAccess } =
+          await import("./cua-permission-broker/linuxCuaPermissionStatus.js");
         const result = await requestLinuxCuaAccess(socket, 120_000);
         if (result.granted) return { ok: true };
         // 把 helper 的原始错误原样带出：上层据此区分「环境不具备授权条件」与
@@ -3867,6 +3858,7 @@ export async function migrateApplicationStorage(
 
 export {
   bindRemoteProjectIdentities,
+  createSourceProjectBinder,
   createRemoteIdentityRegistrationCache,
 } from "#src/project/index.js";
 

@@ -49,6 +49,11 @@ import {
   parseMediaByteRange,
   type MediaPreviewLeaseStore,
 } from "@zcode/services/node";
+import {
+  registerWorkspaceHttp,
+  workspaceRpcCollection,
+  type createSshWorkspaceHost,
+} from "./source-client/index.js";
 import { createHostCapabilityStore } from "./hostCapability.js";
 import { startWebSocketHeartbeat } from "./webSocketHeartbeat.js";
 import {
@@ -56,10 +61,7 @@ import {
   compressStaticAsset,
   selectStaticAssetEncoding,
 } from "./staticAssetCompression.js";
-import {
-  ZCodeEndpointProxyError,
-  type createZCodeEndpointProxy,
-} from "./zcodeEndpointProxy.js";
+import { ZCodeEndpointProxyError, type createZCodeEndpointProxy } from "./zcodeEndpointProxy.js";
 
 function wrapWebSocket(ws: WebSocket): ISocket {
   const onData = new Emitter<VSBuffer>();
@@ -182,6 +184,7 @@ export interface HttpServerOptions {
   workspaces?: ServerRemoteWorkspaceInfo[];
   /** 自部署：本进程注册了 host-native 平台服务，server-info.capabilities 据此声明能力。 */
   hostNative?: boolean;
+  sshWorkspace?: ReturnType<typeof createSshWorkspaceHost>;
   /**
    * 自部署：浏览器侧发往 ZCode endpoint 的固定路径反代。
    * 普通浏览器没有 Electron main 的 net.fetch，直接连 zcode.z.ai 会被 Origin 白名单 403。
@@ -260,6 +263,7 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
       ...(options.virtualProjects ? { virtualProjects: true } : {}),
       processResourceTelemetry: true,
       ...(options.hostNative ? { hostNative: true as const } : {}),
+      ...(options.sshWorkspace && options.authToken?.trim() ? { sshWorkspace: true as const } : {}),
       ...(options.logExportService ? { logExport: true as const } : {}),
       remoteConversationTelemetry: true,
     },
@@ -426,6 +430,21 @@ export function createHttpServer(
       return c.json({ error: "Unauthorized" }, 401);
     });
   }
+
+  if (authToken && options.sshWorkspace)
+    registerWorkspaceHttp(app, upgradeWebSocket, options.sshWorkspace, (ws, access) => {
+      const socket = wrapWebSocket(ws);
+      const protocol = new SocketProtocol(socket);
+      const channels = new ChannelServer(protocol, "ssh-workspace");
+      // Source /ws 已有唯一的 replayable scope，这里只转发，不能二次包 agent 或泄露本地通道。
+      workspaceRpcCollection(access).exposeOnChannelServer(channels);
+      const heartbeat = startWebSocketHeartbeat({ socket: ws, onTimeout: () => ws.terminate() });
+      ws.once("close", () => {
+        heartbeat.dispose();
+        channels.dispose();
+        protocol.dispose();
+      });
+    });
 
   app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));

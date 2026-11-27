@@ -4,6 +4,7 @@ import { SortableProjects } from "@/project-sidebar/SortableProjects.js";
 export { ArchiveManagement } from "@/project-sidebar/ArchiveManagement.js";
 export { useWebRemoteControlRendererActions } from "@/project-sidebar/useWebRemoteControlRendererActions.js";
 export { ProjectManagement } from "@/project-sidebar/ProjectManagement.js";
+import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { ScrollFadeViewport } from "@/components/ui/scroll-fade-viewport.js";
 import { TID_SIDEBAR } from "@zcode/shared/test-ids";
@@ -72,6 +73,7 @@ export type {
 
 // 右侧面板显隐曾让所有项目的菜单和 Tooltip 重渲染；只隔离无关父更新，保留目录/context 订阅。
 export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebarProps) {
+  const platform = useOptionalPlatform();
   const {
     tree: authoritativeTree,
     directory,
@@ -381,7 +383,9 @@ export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebar
                   ? (remoteHostIdFromWorkspaceIdentity(props.workspaceIdentity) ?? "local")
                   : "local"
               }
-              allowDeviceManagement={props.isDesktop === true}
+              allowDeviceManagement={
+                props.isDesktop === true || platform?.remoteWorkspaceKinds?.includes("ssh")
+              }
               projects={tree.projects}
               service={service}
               remoteService={remoteService}

@@ -35,7 +35,7 @@ import type { RemoteAssetDirs } from "./desktopRuntimeEnv.js";
 import {
   ProviderProvisioningEnvironmentCoordinator,
   ProviderProvisioningExecutionError,
-} from "./providerProvisioningEnvironmentCoordinator.js";
+} from "@zcode/server/source-client";
 
 interface RemoteWorkspaceSessionContext {
   workspacePath: string;

@@ -35,6 +35,32 @@ import {
 } from "@/settings/automationConfirmDialogPresentation.js";
 import { SourceServerBoundaryDialogContent } from "@/remote/SourceServerBoundaryDialogContent.js";
 
+import { resolveLocaleFromLanguageTag } from "@zcode/shared";
+import { LOCALE_MESSAGES } from "@/i18n/localeMessages.js";
+
+export function confirmSshDeviceSync(device: string, signal: AbortSignal) {
+  const messages = LOCALE_MESSAGES[resolveLocaleFromLanguageTag(document.documentElement.lang)];
+  if (
+    !messages["remote.sshSync.title"] ||
+    !messages["remote.sshSync.description"] ||
+    !messages["remote.sshSync.allow"]
+  )
+    return Promise.resolve(false);
+  return useConfirmDialogStore
+    .getState()
+    .requestConfirmation(
+      {
+        intent: "ssh-device-provisioning",
+        title: messages["remote.sshSync.title"],
+        description: messages["remote.sshSync.description"],
+        codeBlock: { code: device, language: "text" },
+        confirmLabel: messages["remote.sshSync.allow"],
+        showKeyboardHints: false,
+      },
+      signal,
+    );
+}
+
 export function ConfirmDialogHost() {
   const { intl } = useZCodeIntl();
   const theme = useZCodeStoreWithDefault<Theme>((state) => state.theme, "system");

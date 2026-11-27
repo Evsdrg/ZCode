@@ -41,7 +41,7 @@ import {
   connectServerRemoteOverDuplex,
   type ServerRemoteConnection,
   type ServerRemoteDuplexConnectionOptions,
-} from "./serverRemoteConnection.js";
+} from "@zcode/server/source-client";
 import type { SourceServerDirectory } from "./sourceServerDirectory.js";
 import { isSourceServerAutomaticRecoveryTerminalState } from "./sourceServerRecoveryPolicy.js";
 
