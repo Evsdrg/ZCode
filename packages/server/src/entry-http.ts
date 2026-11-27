@@ -26,7 +26,7 @@ import {
   createSshLineFactory,
   resolveRemoteCdnBaseUrls,
 } from "./source-client/index.js";
-import { formatLogPrefix } from "@zcode/shared";
+import { formatLogPrefix, ZCODE_APP_VERSION_ENV, ZCODE_VERSION } from "@zcode/shared";
 import { resolveRuntimeZCodeEndpointOrigin } from "@zcode/shared/zcodeEndpoint";
 import {
   materializeBundledZCodeBuiltinProviderConfig,
@@ -39,6 +39,10 @@ import { resolveHeadlessBrowserConfig } from "./browser/headlessBrowserConfig.js
 import { createServerAutomationDispatchRuntime } from "./automationDispatch.js";
 
 async function main(): Promise<void> {
+  // 自部署没有 Desktop Main 下发产品版本，Agent 会回退到 CLI 内部版本并写入来源头。
+  // 与 buildHostProcessEnv 一致，以本次构建版本覆盖旧 shell 值，再让既有 spawn 链继承。
+  process.env[ZCODE_APP_VERSION_ENV] = ZCODE_VERSION;
+
   const zcodeBuiltinProviderConfigFilePath = await materializeBundledZCodeBuiltinProviderConfig({
     environmentConfigRoot: getAppConfigDir(),
     content: readBundledZCodeBuiltinProviderConfig(),
