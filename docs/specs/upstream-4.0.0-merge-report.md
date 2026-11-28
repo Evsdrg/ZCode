@@ -106,15 +106,45 @@
 | `/api/media/preview` | ✅ 已注册，缺参返回 400 |
 | 归档永久删除预检 | ✅ `window-controller.previewArchivedTaskDeletions` OK，对话框正常渲染（0 个可删为快照数据所致） |
 
-### 重要发现：4.0.0 host 与 3.18.2 agent 的 createSession 不兼容
+### 重要发现：4.0.0 host 与 3.18.2 agent 的 createSession 不兼容（已定位到字段级）
 
-隔离实例配 3.18.2 闭源 agent 时，首页可打开、设置页正常，但发送消息报「发送失败，请稍后重试」→「草稿会话创建失败，请重试」。服务端 `sendConversationCommandV4` 返回 OK（RPC 层），失败发生在草稿绑定阶段：`useDraftSessionPrewarm` 收到 ACK 但 `ack.status !== "accepted"` 或 `ack.result?.type !== "createSession"`，于是 `current.binding` 为空并抛出该错误。配 4.0.0 闭源 agent 时同一操作完全正常，收到预期回复。
+隔离实例配 3.18.2 闭源 agent 时，首页可打开、设置页正常，但发送消息报「发送失败，请稍后重试」→「草稿会话创建失败，请重试」。配 4.0.0 闭源 agent 时同一操作完全正常，收到预期回复。
 
-已排除的对比项：两版闭源 agent 的 `createSession` 字段集合完全一致（`sessionId`/`additionalDirectories`/`workspaceId`/`cwd`/`worktreeCreation`/`permissionScope`/`firstInput`/`config`/`mcpServers`/`offPeakToolEnabled`/`dynamicWorkflowEnabled`/`dynamicWorkflowMode`），command envelope 字段集合也一致，`commandResultSchema` 的 `createSession` 分支两版无变化，`useDraftSessionPrewarm` / `commandFactory` / `pendingCommandRegistry` / `agentConversationTransport` 在两版开源代码中无差异，两版 `zcode-builtin.json` md5 相同。
+**根因（插桩抓到的 ACK 原文）：**
 
-未定位项：具体是哪个嵌套字段或 ACK 结果形状导致 3.18.2 agent 拒绝，尚未逐字段闭环（需要插桩抓 ACK 原文）。
+```json
+{
+  "status": "failed",
+  "reasonCode": "fault.command.executionFailed",
+  "message": "[{\n  \"code\": \"unrecognized_keys\",\n  \"keys\": [\"totalTokensReminderEnabled\", \"agentAlwaysBackgroundEnabled\"],\n  \"path\": [],\n  \"message\": \"Unrecognized keys: ...\"\n}]"
+}
+```
 
-结论：**开源 4.0.0 host 与闭源 3.18.2 agent 不是完整配对**，生产部署 4.0.0 host 前必须同时升级闭源 deb 到 4.0.0。这比此前协议矩阵中「缺 3 个方法」的判断更严格：即使缺失方法都有降级，`createSession` 这一核心路径仍不可用。
+拒绝发生在 CLI 回应的 `session/requestRuntimePreferences` 响应，而不是 `createSession` 命令本体。完整链路：
+
+1. 浏览器发出 `createSession` → Host 转发给 CLI
+2. CLI 建会话前发起反向请求 `session/requestRuntimePreferences（scope: runtime-materialization）`
+3. Host 在 `packages/services/src/node.ts:2924` 的 `resolveSessionRuntimePreferences` 返回含 `totalTokensReminderEnabled` / `agentAlwaysBackgroundEnabled` 的对象
+4. **3.18.2 闭源 agent 的 `zcodeSessionRuntimePreferencesResultSchema` 是 `.strict()`，且这两个字段在 3.18.2 中根本不存在**（源码证据：3.18.2 `zcode.cjs` 中这两个标识符出现 0 次；4.0.0 出现 11 次）
+5. CLI 解析失败 → 回 `-32603`/执行失败 → 会话未真正建立 → 上层 `useDraftSessionPrewarm` 拿不到 `binding` → 报「草稿会话创建失败」
+
+**决定性验证（三步对照）：**
+
+| 实验 | 结果 |
+|---|---|
+| 原样发送（含两个字段） | ❌ `status: failed`，`unrecognized_keys` |
+| 源码中注释掉两个字段赋值 | ❌ 仍失败（**因为 `zcodeSessionRuntimePreferencesResultSchema` 的 `.default()` 会自动补齐这两个字段**） |
+| 在 `client.respond` 前从响应对象里 `delete` 两个字段 | ✅ `status: accepted`，`createSession` 与 `sendText` 全部 accepted，agent 正常执行工具 |
+
+**关键约束：不能用注释赋值的方式修。** `packages/shared/src/zcode-protocol/index.ts:2217/2219` 的 `totalTokensReminderEnabled: z.boolean().default(false)`、`agentAlwaysBackgroundEnabled: z.boolean().default(true)` 会在 `parse()` 阶段自动注入，必须在**序列化到 wire 之前**按能力协商剔除。
+
+**结论：** 开源 4.0.0 host 与闭源 3.18.2 agent 不是完整配对，`createSession` 核心路径不可用。生产部署 4.0.0 host 必须同时升级闭源 deb 到 4.0.0。
+
+**可选修复方向（尚未实施）：**
+
+- **方案 A（推荐，符合既有模式）**：在 `runtimeCapabilities` 增加一个能力位（如 `sessionRuntimePreferencesV4`），4.0.0 CLI 返回 true；Host 仅在能力位为 true 时才在响应中保留这两个字段，否则 delete。这与现有 `worktreeCwd` / `extensionInputSource` / `conversationQuoteComment` 的单向能力协商完全同构。代价：需同时改 shared schema、CLI（闭源侧无法改，只能等官方）、Host 三处，且对闭源 3.18.2 只能靠“没这个位 = 不带字段”的缺省路径生效。
+- **方案 B（只改 Host，可立即兼容旧 agent）**：Host 的 `resolveSessionRuntimePreferences` 里按 agent 版本/能力决定是否返回这两个字段。问题：目前没有现成的 agent 版本探测（`--version` 可用但值不可靠：3.18.2 报 `0.17.1`、4.0.0 报 `0.18.0`），只能靠 `runtimeCapabilities` 新增位或 method-not-found 探测。
+- **方案 C（不建议）**：所有情况下都不发这两个字段。会让 4.0.0 的“令牌用量提醒”和“子任务默认后台运行”两个功能失效。
 
 ## 七、未做
 
