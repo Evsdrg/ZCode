@@ -115,6 +115,19 @@ export function createLocalWindowControllerService(options: {
         ...(address.workspaceIdentity ? { workspaceIdentity: address.workspaceIdentity } : {}),
       });
     },
+    // 批量预检（4.0.0 新增）：自部署即本机 Host，直接转交同一任务服务。
+    // 旧 CLI 不认识 `sessionDeletionPreviewBatch` 时的逐项回退在 taskService adapter 内部完成，
+    // 这里不再重复分组或兜底，避免两处各维护一套批量语义。
+    async previewArchivedTaskDeletions({ addresses }) {
+      if (addresses.length === 0) return { results: [] };
+      return taskService.previewArchivedTaskDeletions({
+        tasks: addresses.map((address) => ({
+          taskId: address.taskId,
+          workspacePath: address.workspacePath,
+          ...(address.workspaceIdentity ? { workspaceIdentity: address.workspaceIdentity } : {}),
+        })),
+      });
+    },
     async permanentlyDeleteArchivedTask({ address, revision, operationId }) {
       const result = await taskService.permanentlyDeleteArchivedTask({
         taskId: address.taskId,
@@ -231,6 +244,11 @@ export function createLocalWindowControllerService(options: {
     // 事件只在提交成功的当下发出，订阅者按 workspace 自行过滤。
     onDynamicTasksRemovedSignal(): Event<WindowHostTasksRemovedSignal> {
       return tasksRemovedEmitter.event;
+    },
+    // 项目显示顺序只服务于「桌面 attachment 上报 → 手机项目树投影」这一条链路。
+    // 自部署没有手机项目树投影消费者，按契约允许的空操作实现，不写 Host 的 projects.position。
+    async setProjectDisplayOrder() {
+      return;
     },
   };
 }

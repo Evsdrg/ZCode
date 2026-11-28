@@ -73,6 +73,8 @@ export function ShortcutSettingsSection({
       // 完整视图无平台依赖（纯前端 state），Web 同样提供改键入口；
       // 仅手机远控不展示——其宿主是另一个窗口，浮窗定位语义不成立。
       if (entry.id === "toggleSidePaneFullView" && !supportsSidePaneFullView) return false;
+      // 语音输入只在桌面端提供（依赖 Electron preload 的 microphone 能力），Web 和手机远控没有处理器。
+      if (entry.id === "toggleVoiceInput" && !isDesktop) return false;
       const matchesText =
         !keyword ||
         entry.id.toLowerCase().includes(keyword) ||
@@ -84,7 +86,7 @@ export function ShortcutSettingsSection({
         (effective[entry.id] ?? []).some((binding) => isSamePhysicalBinding(binding, keyBinding));
       return matchesText && matchesKey;
     });
-  }, [commandLabel, effective, supportsSidePaneFullView, keySearch.binding, query]);
+  }, [commandLabel, effective, isDesktop, supportsSidePaneFullView, keySearch.binding, query]);
 
   const persistBindings = useCallback(
     async (next: Record<string, string[]>) => {
