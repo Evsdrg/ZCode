@@ -93,7 +93,7 @@
 
 ## 六、隔离实例验收
 
-端口 `13947` / `13948`，独立 `HOME` 与 `ZCODE_DATA_BASE_DIR`，生产快照的 tasks-index 副本。
+使用独立端口、独立 `HOME` 与 `ZCODE_DATA_BASE_DIR`，生产快照的 tasks-index 副本。
 
 | 项 | 结果 |
 |---|---|
@@ -146,9 +146,33 @@
 - **方案 B（只改 Host，可立即兼容旧 agent）**：Host 的 `resolveSessionRuntimePreferences` 里按 agent 版本/能力决定是否返回这两个字段。问题：目前没有现成的 agent 版本探测（`--version` 可用但值不可靠：3.18.2 报 `0.17.1`、4.0.0 报 `0.18.0`），只能靠 `runtimeCapabilities` 新增位或 method-not-found 探测。
 - **方案 C（不建议）**：所有情况下都不发这两个字段。会让 4.0.0 的“令牌用量提醒”和“子任务默认后台运行”两个功能失效。
 
-## 七、未做
+## 七、生产部署（2026-11-28）
 
-- 未合并回 `selfhost/maintained`
-- 未推送
-- 未部署生产、未重启 `zcode-web-local`、未升级闭源 deb
-- 生产全程保持 3.18.2 运行，`NRestarts=3`、`MainPID=6272` 均未变化
+按用户决定「升级到 4」执行成对升级，不采用 host 侧兼容方案。
+
+| 步骤 | 结果 |
+|---|---|
+| 冻结基线 | 合并 `rehearsal/upstream-4.0.0` 快进到 `selfhost/maintained`，HEAD `9b3010c4`，工作区 clean |
+| 依赖 | `pnpm install --frozen-lockfile` 完成（Node 24.14.0 / pnpm 10.33.2） |
+| 门禁 | typecheck ✅；lint 0 error / 552 warning ✅；架构检查 0 violations ✅；`pnpm test:selfhost` 456 passed / 4 skipped ✅ |
+| 构建 | server `5,034,643 B`、无裸 `@zcode/services/node`；web `ZCODE_ENV=production ZCODE_PRIVATE_DEPLOYMENT=1` |
+| 闭源 deb | 3.18.2-10443 → **4.0.0-10870**；deb SHA-512 与官方 manifest 逐字节一致；`dpkg -V zcode` 无差异；`zcode.cjs` md5 `e98c7764` 与安装包内文件一致 |
+| 数据库/凭据/产物备份 | 任务库、setting、credentials、credential-secret、provider_config、旧 server/web dist、旧 zcode.cjs 与 dpkg 状态全部备份 |
+| 服务重启 | `zcode-web-local` 新 PID，`NRestarts=0`，`server-info.version` = `4.0.0` |
+| 鉴权 | 无 token 401 / 有 token 200 |
+
+**部署后实测：**
+
+| 项 | 结果 |
+|---|---|
+| 4.0.0 host + 4.0.0 agent 完整对话 | ✅ 浏览器发送消息后 3 秒收到 `OK`，`sendConversationCommandV4` 全部 OK |
+| `ZCODE_APP_VERSION` 传递 | ✅ agent 子进程环境中为 `4.0.0` |
+| 设置页分区 | ✅ 18 个分区全部渲染（含 4.0.0 新增的「键盘快捷键」「行为与工具」），console error = 0 |
+| 归档批量预检 `deletionPreviewBatch` | ✅ `previewArchivedTaskDeletions` 返回 OK，26 个归档会话完成预检并显示逐项范围与「本次无法删除」原因 |
+| 日志导出 | ✅ `/api/logs/export` 返回 200、`application/zip`，临时目录随后清空 |
+| 媒体预览路由 | ✅ 已注册，缺参返回 400 |
+| CUA helper | ✅ 新进程 socket 就绪 |
+
+### 关于 host 侧兼容 3.18.2 agent
+
+按用户决定**不做**兼容层，改为成对升级。上面「重要发现」一节保留字段级根因与三个候选方案，作为历史记录，供将来若需回退或支持旧 agent 时参考。
