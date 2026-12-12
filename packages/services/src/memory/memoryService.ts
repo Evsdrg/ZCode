@@ -9,7 +9,6 @@ import { lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/pr
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { readProjectMemoryFileFromStableHandle } from "#src/memory/projectMemoryStableRead.js";
-import { getZCodeDataRootDir } from "#src/paths.js";
 
 const PROJECT_MEMORY_INDEX_FILE_NAME = "MEMORY.md";
 const PROJECT_MEMORY_DIRECTORY_NAME = "memory";
@@ -20,7 +19,8 @@ function isNotFoundError(error: unknown): boolean {
 }
 
 function getProjectMemoriesRoot(): string {
-  return join(getZCodeDataRootDir(), "cli", "memories", "projects");
+  // 桌面数据位置不迁移 CLI 记忆；与 CLI 展开默认存储路径中的 ~ 一致。
+  return join(homedir(), ".zcode", "cli", "memories", "projects");
 }
 
 function isValidPathSegment(value: string): boolean {

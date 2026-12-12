@@ -23,6 +23,7 @@ import { logger } from "@/logger.js";
 import { startUserAction } from "@/lib/userActionTelemetry.js";
 import { SettingsGroupCard, SettingsRow } from "@/settings/SettingsPageParts.js";
 import { FileTreeHtmlOpenSetting } from "@/settings/FileTreeHtmlOpenSetting.js";
+import { DefaultBrowserSettings } from "@/settings/ChromeExtensionBridgeSetting.js";
 import { usePluginManagementStore } from "@/store/pluginManagementStore.js";
 import { useSkillStore } from "@/store/skillStore.js";
 import { clearBrowserRecentVisits } from "@/store/browserRecentVisitsStore.js";
@@ -214,7 +215,7 @@ export function BrowserSettingsSection({
       });
       try {
         const result = await platform.clearEmbeddedBrowserData(mode);
-        if (result.success && mode === "all") clearBrowserRecentVisits();
+        if (result.success && mode === "all") await clearBrowserRecentVisits();
         trace.complete({ resultSource: "platform_result" });
         toast(
           intl.formatMessage({
@@ -270,35 +271,7 @@ export function BrowserSettingsSection({
               ) : undefined
             }
           />
-          {/* 导入登录状态是“开启内置浏览器控制”之后的配套动作，与开关同卡片表达先后关系；
-              清除类破坏性操作仍留在“浏览器数据”分组。
-              Windows App-Bound 导入链路暂未开放，先隐藏入口但保留底层实现和清理能力。*/}
-          {!isWindowsDesktop && importAvailable ? (
-            <SettingsRow
-              searchId="settings.browser.import.title"
-              label={intl.formatMessage({ id: "settings.browser.import.title" })}
-              description={intl.formatMessage({
-                id: "settings.browser.import.description",
-              })}
-              control={
-                <BrowserOperationButton
-                  operation="import"
-                  pendingOperation={pendingOperation}
-                  disabled={operationDisabled}
-                  onClick={() => void handleImport()}
-                >
-                  {intl.formatMessage({ id: "settings.browser.import.action" })}
-                </BrowserOperationButton>
-              }
-              detail={
-                lastImportResult ? (
-                  <div className="text-ui-base text-foreground-subtle">
-                    {formatImportSummary(lastImportResult, intl.formatMessage)}
-                  </div>
-                ) : undefined
-              }
-            />
-          ) : null}
+          {isDesktop ? <DefaultBrowserSettings /> : null}
         </SettingsGroupCard>
       </section>
 
@@ -358,6 +331,34 @@ export function BrowserSettingsSection({
           </div>
         ) : null}
         <SettingsGroupCard>
+          {/* Windows App-Bound 导入链路暂未开放，先隐藏入口但保留底层实现和清理能力。
+              自部署 Web 无 importChromeBrowserData 能力，按方法存在性隐藏。*/}
+          {!isWindowsDesktop && importAvailable ? (
+            <SettingsRow
+              searchId="settings.browser.import.title"
+              label={intl.formatMessage({ id: "settings.browser.import.title" })}
+              description={intl.formatMessage({
+                id: "settings.browser.import.description",
+              })}
+              control={
+                <BrowserOperationButton
+                  operation="import"
+                  pendingOperation={pendingOperation}
+                  disabled={operationDisabled}
+                  onClick={() => void handleImport()}
+                >
+                  {intl.formatMessage({ id: "settings.browser.import.action" })}
+                </BrowserOperationButton>
+              }
+              detail={
+                lastImportResult ? (
+                  <div className="text-ui-base text-foreground-subtle">
+                    {formatImportSummary(lastImportResult, intl.formatMessage)}
+                  </div>
+                ) : undefined
+              }
+            />
+          ) : null}
           <SettingsRow
             searchId="settings.browser.clearCache.title"
             label={intl.formatMessage({

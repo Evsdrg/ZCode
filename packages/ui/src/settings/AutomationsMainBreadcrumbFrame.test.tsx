@@ -1,7 +1,14 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AutomationsMainBreadcrumbFrame } from "@/settings/AutomationsMainBreadcrumbFrame.js";
 import { SettingsBreadcrumbReporter } from "@/settings/SettingsHeaderBreadcrumb.js";
+
+// 4.2.0 在桌面拖拽区新增了 WorkspaceHelpMenuButton，它依赖 intl / platform /
+// clientConfigService / feedbackStore。本测试只验证「拖拽区与面包屑解耦」这一契约，
+// 不验证帮助菜单，因此把帮助按钮替换成空实现，避免无关依赖链。
+vi.mock("@/WorkspaceHelpMenuButton.js", () => ({
+  WorkspaceHelpMenuButton: () => null,
+}));
 
 // 覆盖本次改动第 4 项：Automations 主视图的拖拽区与面包屑解耦。
 // 修复前两者被同一个 isDesktop 绑死，自部署浏览器形态下面包屑整块缺失，
@@ -19,6 +26,8 @@ describe("AutomationsMainBreadcrumbFrame", () => {
       <AutomationsMainBreadcrumbFrame
         ariaLabel={ariaLabel}
         isDesktop={isDesktop}
+        leadingInsetClassName=""
+        showWindowControls={false}
         sectionLabel="定时任务"
       >
         <SettingsBreadcrumbReporter items={[{ label: "某个自动化" }]} />
