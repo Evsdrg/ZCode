@@ -77,6 +77,25 @@ describe("server info HTTP endpoint", () => {
     });
   });
 
+  it("announces managed worktrees only when the host registers the services", async () => {
+    // createLocalServices 无条件注册两个 worktree descriptor；entry-http 据此传 true。
+    // 未传时不能声明：浏览器会向不存在的频道发请求并等超时。
+    const enabled = createHttpServer(new ServiceCollection(), 0, { managedWorktrees: true });
+    servers.push(enabled);
+    const enabledAddress = enabled.address() as AddressInfo;
+    const enabledInfo = await fetch(`http://127.0.0.1:${enabledAddress.port}/api/server-info`);
+    expect(await enabledInfo.json()).toMatchObject({
+      capabilities: { managedWorktrees: true },
+    });
+
+    const disabled = createHttpServer(new ServiceCollection(), 0);
+    servers.push(disabled);
+    const disabledAddress = disabled.address() as AddressInfo;
+    const disabledInfo = await fetch(`http://127.0.0.1:${disabledAddress.port}/api/server-info`);
+    const body = (await disabledInfo.json()) as { capabilities: Record<string, unknown> };
+    expect(body.capabilities.managedWorktrees).toBeUndefined();
+  });
+
   it("announces virtual projects only for an initialized owner host", async () => {
     const server = createHttpServer(new ServiceCollection(), 0, {
       serverId: "owner",

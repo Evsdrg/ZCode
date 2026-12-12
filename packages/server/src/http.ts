@@ -184,6 +184,12 @@ export interface HttpServerOptions {
   workspaces?: ServerRemoteWorkspaceInfo[];
   /** 自部署：本进程注册了 host-native 平台服务，server-info.capabilities 据此声明能力。 */
   hostNative?: boolean;
+  /**
+   * 自部署：本进程的 `createLocalServices` 注册了 `IManagedWorktreeService` 与
+   * `IManagedWorktreeInventoryService`。声明后浏览器才会创建这两个 RPC 代理（设置页 Worktrees）。
+   * 未声明时 Web 不建代理，避免向不存在的频道发请求后等超时。
+   */
+  managedWorktrees?: boolean;
   sshWorkspace?: ReturnType<typeof createSshWorkspaceHost>;
   /**
    * 自部署：浏览器侧发往 ZCode endpoint 的固定路径反代。
@@ -263,6 +269,7 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
       ...(options.virtualProjects ? { virtualProjects: true } : {}),
       processResourceTelemetry: true,
       ...(options.hostNative ? { hostNative: true as const } : {}),
+      ...(options.managedWorktrees ? { managedWorktrees: true as const } : {}),
       ...(options.sshWorkspace && options.authToken?.trim() ? { sshWorkspace: true as const } : {}),
       ...(options.logExportService ? { logExport: true as const } : {}),
       remoteConversationTelemetry: true,

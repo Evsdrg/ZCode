@@ -253,6 +253,8 @@ interface WebBootstrapResult {
   hostNative?: boolean;
   /** 宿主是否提供日志导出接口（server-info.capabilities.logExport）。 */
   logExport?: boolean;
+  /** 宿主是否注册了 managed worktree 服务（server-info.capabilities.managedWorktrees）。 */
+  managedWorktrees?: boolean;
   sshWorkspace?: boolean;
 }
 
@@ -490,6 +492,9 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
         ? { sshWorkspace: true }
         : {}),
       ...(serverInfo.capabilities?.logExport === true ? { logExport: true } : {}),
+      ...(serverInfo.capabilities?.managedWorktrees === true
+        ? { managedWorktrees: true }
+        : {}),
     };
   } catch {
     return { wsUrl };
@@ -1935,6 +1940,8 @@ async function bootstrapWebApp() {
       webRemoteControlRelay: true,
       // 自部署 server 声明能力时才建 host-native 代理；手机远控/旧 server 保持 undefined。
       hostNative: bootstrap.hostNative === true,
+      // 自部署 server 声明 managedWorktrees 时才建 worktree 代理；手机远控/旧 server 保持 undefined。
+      managedWorktrees: bootstrap.managedWorktrees === true,
     });
     openedOnce = true;
     // 页面隐藏时暂停本连接的投递（切标签/锁屏/切后台），恢复可见时回前台档位。

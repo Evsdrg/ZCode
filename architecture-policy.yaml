@@ -2791,7 +2791,8 @@ exceptions:
     paths:
       - packages/services/src/cua-permission-broker/linuxCuaHelper.ts
       - packages/services/src/cua-permission-broker/linuxCuaPermissionStatus.ts
-    reason: Linux CUA 的 Helper 启动/探活与权限状态探测；复用既有 cua-permission-broker 目录内的 ICuaPermissionService 契约与 node.ts 装配点，不接管整个既有目录（该目录另有 11 个存量文件属于上游）。
+      - packages/services/src/cua-permission-broker/cuaHelperInstaller.ts
+    reason: Linux CUA 的 Helper 启动/探活、权限状态探测与 installer 装配；复用既有 cua-permission-broker 目录内的 ICuaPermissionService 契约与 node.ts 装配点，不接管整个既有目录（该目录另有 11 个存量文件属于上游）。cuaHelperInstaller.ts 是上游 4.2.0 删除、fork 保留的必要依赖（createCanonicalCuaHelperInstaller / defaultCuaHelperVerifierDependencies 仍由 @zcode/zcode-cua/broker/server 导出）。
   - id: message-markdown-cjk-bare-url-unmanaged-new-file
     rule: unmanaged-new-file
     paths:

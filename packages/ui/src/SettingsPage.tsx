@@ -2240,7 +2240,7 @@ export function SettingsPage({
                               onLogin={onLogin}
                               onOpenTask={onOpenTask}
                             />
-                          ) : activeSection === "worktrees" && isDesktop ? (
+                          ) : activeSection === "worktrees" ? (
                             <WorktreesSettingsSection
                               key={`worktrees:${settingsSectionNavigationVersion}`}
                               workspacePath={activeWorkspacePath}

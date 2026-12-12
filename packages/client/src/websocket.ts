@@ -23,6 +23,11 @@ interface WebSocketConnectionOptions {
   webRemoteControlRelay?: boolean;
   /** 自部署 server 注册了 host-native 服务时开启对应代理。 */
   hostNative?: boolean;
+  /**
+   * 自部署 server 声明了 `managedWorktrees` 能力时开启 worktree 代理。
+   * 代理对象不能证明远端注册了频道，因此只在 server-info 显式声明时创建。
+   */
+  managedWorktrees?: boolean;
 }
 
 function wrapBrowserWebSocket(ws: WebSocket): ISocket {
@@ -110,6 +115,7 @@ export function connectViaWebSocket(
           signal: connection.signal,
           webRemoteControlRelay: options?.webRemoteControlRelay,
           hostNative: options?.hostNative,
+          managedWorktrees: options?.managedWorktrees,
         }),
       );
     });
@@ -122,6 +128,7 @@ export function connectViaProtocol(
     windowProjectDirectory?: boolean;
     webRemoteControlRelay?: boolean;
     hostNative?: boolean;
+    managedWorktrees?: boolean;
     signal?: AbortSignal;
   } = {},
 ): IServiceAccessor {
@@ -131,5 +138,13 @@ export function connectViaProtocol(
   const dispose = () => client.dispose();
   if (options.signal?.aborted) dispose();
   else options.signal?.addEventListener("abort", dispose, { once: true });
-  return new RemoteServiceAccess(client, options);
+  const { managedWorktrees, ...remoteOptions } = options;
+  return new RemoteServiceAccess(client, {
+    ...remoteOptions,
+    // server-info 的单一能力位在浏览器侧展开成两个代理开关：设置页读 inventory，
+    // composer/fork 入口读 worktrees。两者由同一份服务装配提供，不可拆开。
+    ...(managedWorktrees
+      ? { managedWorktreeService: true, managedWorktreeInventoryService: true }
+      : {}),
+  });
 }

@@ -117,8 +117,8 @@ export const ProjectSidebarNode = memo(
         additionalActions={[
           ...remoteActions(project),
           // 设置 › Worktrees 按设备管理，并预选项目所在设备与该项目（docs/git/worktree.md §3.10）。
-          // 只在桌面显示；远程项目需要能定位到设备（Source Server 项目）。
-          ...(isDesktop && !isWebRemoteControl && (project.hostId === "local" || sourceServerId)
+          // 自部署 Web 与桌面共用同一分区（docs/specs/selfhost-worktrees.md）；手机远控无本机设备可管，不显示。
+          ...(!isWebRemoteControl && (project.hostId === "local" || sourceServerId)
             ? [
                 {
                   id: "worktrees",

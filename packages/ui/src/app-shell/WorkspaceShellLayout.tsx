@@ -1644,8 +1644,8 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   const draftProjectId = useZCodeSessionStore(
     (state) => state.getWorkspaceState(workspaceAbsPath, workspaceIdentity).draftProjectId ?? null,
   );
-  // worktree 复选框对桌面的 Git 项目草稿开放，本地与远程项目相同（docs/git/worktree.md §3.1、§3.13）；
-  // 手机与 Web 不提供创建入口。
+  // worktree 复选框对 Git 项目草稿开放，本地与远程项目相同（docs/git/worktree.md §3.1、§3.13）；
+  // 自部署 Web 同样具备（docs/specs/selfhost-worktrees.md），仅手机远控不提供创建入口。
   const worktreeEligible =
     activeWorkspacePurpose === "project" &&
     !isOfficeMode &&

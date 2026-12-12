@@ -201,7 +201,8 @@ const BASE_SETTINGS_SECTIONS: SettingsSectionDefinition[] = [
     titleId: "projectManagement.nav",
     groupId: "dataAndStats",
   },
-  // 受管 worktree 按设备统一管理，紧跟项目管理（docs/git/worktree.md §3.10），仅桌面端。
+  // 受管 worktree 按设备统一管理，紧跟项目管理（docs/git/worktree.md §3.10）。
+  // 服务装配在 createLocalServices，自部署 Web 同样具备（docs/specs/selfhost-worktrees.md）。
   {
     id: "worktrees",
     icon: FolderGit2,
@@ -285,7 +286,6 @@ const DESKTOP_ONLY_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   "remoteDevices",
   "dataSync",
   "shares",
-  "worktrees",
 ]);
 
 export function isSettingsSectionAvailable(
