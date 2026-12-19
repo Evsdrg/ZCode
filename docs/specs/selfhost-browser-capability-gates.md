@@ -183,3 +183,65 @@ load/save MCP 目录操作回退该服务，两者都缺席才保持原静默行
 桌面语义不变。测试 `packages/web/test/webPlatformMcpFallback.test.ts` 覆盖回退与
 原行为两条路径。生效需重建 web 静态产物；保存（增删改 user-scope MCP）同样经此回退
 落到 server 端 `~/.zcode/cli/config.json`。
+
+## 2026-12-13 记忆详情查看器门控恢复（3.18.0 起回归）
+
+上游 3.18.0 把 `SettingsPage` 里的 `MemorySettingsSection` 替换为新的 `MemorySettingsPage`，
+引入设备 scope（本地 / 远程 Source）并把查看器判定写成
+`projectMemoryViewerAvailable={isDesktop && isLocal}`（`MemorySettingsSection.tsx:182`）。
+自部署 Web 不传 `isDesktop`，因此重新显示「记忆详情仅支持在本地桌面端查看，请前往本地桌面端的
+"记忆" 设置。」——这是 3.16.2 修复（提交 `32baccde`）在 3.18.0 同步时丢失后的回归。
+
+复核事实：
+
+- `IMemoryService` 在 `createLocalServices` 中无条件注册，并由 server 主 `/ws` 的
+  `services.exposeOnChannelServer` 暴露；`MemorySettingsViewer` 只调用
+  `memoryService.listProjectMemories()`，不依赖 Electron。
+- 列表里的“在编辑器中打开”按钮走 `WorkspaceEditorButtonGroup` 的
+  `platform.getInstalledEditors()` / `platform.openInEditor()`；自部署 Web 已通过
+  host-native 服务真实实现，手机远控无编辑器时组件返回 null。
+- 桌面端只有本地设备可看，远程 Source 设备仍显示
+  `settings.memory.viewer.remoteUnavailable`；手机远控保持上游的非本地提示。
+
+修复：新增显式平台能力位 `IPlatformService.canViewProjectMemories`。
+
+- `desktopPlatform.ts`：`true`（本地设备；远程设备仍被 `isLocal` 拦住）。
+- `createWebPlatform`：无 `externalWebRemoteControlProxy`（自部署普通 Web）时声明 `true`；
+  手机远控（`platformProxy` 存在）不声明。
+- `SettingsPage` 把 `platform.canViewProjectMemories` 传入 `MemorySettingsPage`；
+  `MemorySettingsPage` 缺省回退到 `isDesktop`，`MemoryDeviceSettings` 改为
+  `projectMemoryViewerAvailable={canViewProjectMemories && isLocal}`。
+
+同时修复 `createLocalServices` 中 `IMemoryService` 的注册接线：此前注册调用的是
+`createMemoryService()` 新建未配置实例，而不是上方已装配 `listKnownWorkspaces` 的
+`memoryService` 实例，导致 `docs/specs/selfhost-memory-label-resolution.md` 的
+identity scope 标签反查实际未生效。现改为注册同一实例。
+
+### 状态所有者
+
+- 能力事实：`IPlatformService.canViewProjectMemories`（各平台实现是唯一声明点）。
+- 设备范围：`MemorySettingsSection` 的 `device.kind === "local"`；远程 Source 设备仍不可看。
+- 记忆目录数据：`IMemoryService`（`packages/services/src/memory/memoryService.ts`），读取 server /
+  桌面 host 所在机器的 `~/.zcode/cli/memories/projects`。
+
+### 不变量
+
+1. 判定必须用显式能力位 `canViewProjectMemories`，不得用 `memoryService.listProjectMemories`
+   的存在性判断（代理对象总是存在）。
+2. 桌面端远程 Source 设备仍显示 `remoteUnavailable`；不得因本次解锁把远程设备一并开放。
+3. 手机远控不声明该能力，保持原有本地桌面端提示。
+
+### 验收场景
+
+1. 自部署 WebUI → 设置 → 记忆（开启工作区记忆）→ 显示工作区下拉、文件列表与刷新按钮，
+   不再出现「记忆详情仅支持在本地桌面端查看」。
+2. 文件列表的编辑器按钮可打开 host-native 提供的本机编辑器（有已安装编辑器时）。
+3. identity scope（`project-<hash>`）标签显示真实工作区叶子名，不再是恒名 `project`。
+4. Electron 桌面端本地设备行为不变；桌面端远程 Source 设备仍显示 `remoteUnavailable`。
+5. 手机远控保持原提示。
+
+### 测试
+
+- `packages/web/src/platform/contract.test.ts`：自部署 Web 声明 `canViewProjectMemories`，
+  手机远控（`externalWebRemoteControlProxy`）不声明，且与其它能力互不牵连。
+- 组件级验收走隔离实例的浏览器实测（本仓库 App 业务单测已退役）。

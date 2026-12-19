@@ -153,6 +153,9 @@ export function createWebPlatform(options?: {
     // 由 server 真实实现并注册到 RPC，写入的就是 server 所在机器的 `~/.zcode/AGENTS.md`，
     // 与桌面端语义一致。手机远控不声明——其 base services 可能归属远程 Source。
     canEditUserInstructions: true,
+    // 自部署：server 就是宿主机，IMemoryService 已在 createLocalServices 注册并随主 WebSocket
+    // 暴露，MemorySettingsViewer 纯走该 RPC。手机远控（platformProxy）不声明，保持上游的非本地提示。
+    ...(platformProxy ? {} : { canViewProjectMemories: true }),
     // 自部署：server 打包日志并通过 `/api/logs/export` 回给浏览器下载。仅在 server 真的注册了
     // logExportService（server-info.capabilities.logExport）时声明，否则入口不该出现。
     ...(options?.logExport ? { canExportLogs: true } : {}),

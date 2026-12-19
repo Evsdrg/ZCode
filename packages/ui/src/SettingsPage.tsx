@@ -2164,6 +2164,7 @@ export function SettingsPage({
                               workspacePath={activeWorkspacePath}
                               workspaceIdentity={activeWorkspaceIdentity}
                               isDesktop={Boolean(isDesktop)}
+                              canViewProjectMemories={platform.canViewProjectMemories}
                               workspaceDisplayNames={memoryWorkspaceDisplayNames}
                             />
                           ) : activeSection === "plugin" ? (

@@ -874,6 +874,14 @@ export interface IPlatformService {
   canEditUserInstructions?: boolean;
 
   /**
+   * 是否可查看宿主机的 Project Memory 详情（设置 › 记忆）。
+   * 桌面端本地设备与自部署 Web（server 就是宿主机）为 true；手机远控不声明——
+   * 它的 base services 归属受控 Host，保持非本地提示。桌面端远程 Source 设备
+   * 仍由调用方的 isLocal 判定屏蔽（显示 remoteUnavailable）。
+   */
+  canViewProjectMemories?: boolean;
+
+  /**
    * 是否可导出诊断日志（打包日志目录并交给用户）。
    * 桌面端由 Electron main 打包并用系统文件管理器定位；自部署 Web 由 server 打包 zip
    * 后作为浏览器下载（`/api/logs/export`），两者都真实可用，故共用同一个设置入口。

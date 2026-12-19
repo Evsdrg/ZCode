@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { createWebPlatform } from "#src/platform/index.js";
+import type { WebRemoteControlPlatformProxy } from "#src/platform/contract.js";
 import { saveBrowserFile } from "#src/platform/saveBrowserFile.js";
 
 describe("web platform boundary", () => {
@@ -11,6 +12,8 @@ describe("web platform boundary", () => {
     expect(platform.canConfigureManagedBrowserCertificates).toBeUndefined();
     // 个性化指令由 server 侧的 settingService 真实实现，与 host-native 无关。
     expect(platform.canEditUserInstructions).toBe(true);
+    // 自部署 Web：server 就是宿主机，IMemoryService 已注册并随主 WebSocket 暴露。
+    expect(platform.canViewProjectMemories).toBe(true);
     // 可选方法不实现就不要写桩：UI 的存在性判定必须拿到 undefined。
     expect(platform.importChromeBrowserData).toBeUndefined();
     expect(platform.openExternalFile).toBeUndefined();
@@ -74,6 +77,23 @@ describe("web platform boundary", () => {
     expect(platform.canConfigureManagedBrowserCertificates).toBe(true);
     expect(platform.canEditUserInstructions).toBe(true);
     expect(platform.canOpenLocalFiles).toBe(false);
+  });
+
+  it("手机远控不声明记忆详情能力，自部署 Web 与其它能力互不牵连", () => {
+    const phoneRemoteProxy = {
+      requestPlatformMethod: async () => undefined,
+    } as unknown as WebRemoteControlPlatformProxy;
+    const phoneRemote = createWebPlatform({
+      externalWebRemoteControlProxy: phoneRemoteProxy,
+    });
+    expect(phoneRemote.canViewProjectMemories).toBeUndefined();
+    expect(phoneRemote.canOpenLocalFiles).toBe(false);
+
+    // 自部署普通 Web（无 platformProxy）才声明；不依赖 hostNative/logExport。
+    const selfHosted = createWebPlatform();
+    expect(selfHosted.canViewProjectMemories).toBe(true);
+    expect(selfHosted.canOpenLocalFiles).toBe(false);
+    expect(selfHosted.canExportLogs).toBeUndefined();
   });
 
   it("getSystemLocale 按 navigator.language 归一到 zh-CN / en-US", async () => {

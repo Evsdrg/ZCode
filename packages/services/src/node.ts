@@ -3621,7 +3621,10 @@ export function createLocalServices(options: {
         grantWorkspaceHookTrust: (params) => zcodeAgentService.grantWorkspaceHookTrust(params),
       }),
     )
-    .register(IMemoryService, createMemoryService())
+    // Bug 原因：上方已创建带 listKnownWorkspaces 的 memoryService，但注册时又调用
+    // createMemoryService() 新建未配置实例，导致 identity scope 标签反查（spec：
+    // docs/specs/selfhost-memory-label-resolution.md）实际失效。必须注册同一实例。
+    .register(IMemoryService, memoryService)
     .register(IOutputStyleService, createOutputStyleService())
     .register(ISettingsSyncService, createSettingsSyncService({ settingService }))
     .register(

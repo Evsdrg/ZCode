@@ -32,6 +32,8 @@ interface MemorySettingsPageProps {
   workspacePath?: string | null;
   workspaceIdentity?: string | null;
   isDesktop: boolean;
+  /** 是否可查看当前设备的 Project Memory 详情；缺省回退到 isDesktop（兼容旧调用方）。 */
+  canViewProjectMemories?: boolean;
   workspaceDisplayNames: readonly string[];
 }
 
@@ -39,14 +41,17 @@ const LOCAL_MEMORY_DEVICE = { kind: "local" } as const;
 
 export function MemorySettingsPage(props: MemorySettingsPageProps) {
   const services = useBaseWorkspaceServices();
-  // 手机保留当前 Host 的入口，不挂载桌面设备目录或申请 source-settings attachment。
-  if (props.isDesktop) return <DesktopMemorySettingsPage {...props} />;
+  const canViewProjectMemories = props.canViewProjectMemories ?? props.isDesktop;
+  // 手机远控与自部署 Web 都只显示当前 Host 的入口，不挂载桌面设备目录或申请 source-settings attachment。
+  if (props.isDesktop) {
+    return <DesktopMemorySettingsPage {...props} canViewProjectMemories={canViewProjectMemories} />;
+  }
   return (
     <ServiceProvider services={services}>
       <MemoryDeviceSettings
         services={services}
         device={LOCAL_MEMORY_DEVICE}
-        isDesktop={false}
+        canViewProjectMemories={canViewProjectMemories}
         workspaceDisplayNames={props.workspaceDisplayNames}
       />
     </ServiceProvider>
@@ -58,6 +63,7 @@ function DesktopMemorySettingsPage({
   workspacePath,
   workspaceIdentity,
   isDesktop,
+  canViewProjectMemories = isDesktop,
   workspaceDisplayNames,
 }: MemorySettingsPageProps) {
   const scope = useSettingsScope({ workspacePath, workspaceIdentity });
@@ -95,7 +101,7 @@ function DesktopMemorySettingsPage({
           <MemoryDeviceSettings
             services={user.unscopedServices}
             device={scope.device}
-            isDesktop={isDesktop}
+            canViewProjectMemories={canViewProjectMemories}
             workspaceDisplayNames={workspaceDisplayNames}
           />
         </ServiceProvider>
@@ -107,12 +113,12 @@ function DesktopMemorySettingsPage({
 function MemoryDeviceSettings({
   services,
   device,
-  isDesktop,
+  canViewProjectMemories,
   workspaceDisplayNames,
 }: {
   services: IServiceAccessor;
   device: SettingsScopeDevice;
-  isDesktop: boolean;
+  canViewProjectMemories: boolean;
   workspaceDisplayNames: readonly string[];
 }) {
   const { intl } = useZCodeIntl();
@@ -179,7 +185,7 @@ function MemoryDeviceSettings({
           memoryService={services.memoryService}
           onMemoryEnabledChange={onMemoryEnabledChange}
           disabled={loading || saving || Boolean(readError)}
-          projectMemoryViewerAvailable={isDesktop && isLocal}
+          projectMemoryViewerAvailable={canViewProjectMemories && isLocal}
           remoteDevice={!isLocal}
           workspaceDisplayNames={workspaceDisplayNames}
         />

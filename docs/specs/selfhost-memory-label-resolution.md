@@ -62,3 +62,9 @@ TaskIndexRepo（只读新增 listDistinctWorkspaceIdentities / 复用 listDistin
 - 反查只在 `listProjectMemories()` 执行时进行，不缓存跨请求状态（列表本身每请求重读磁盘）。
 - 闭源 agent 未来若改 keySource 算法，反查失配只是回退现状显示，不会错标
   （hash 不同 → Map 不命中 → 原 slug）。
+
+## 2026-12-13 接线修复
+
+`createLocalServices` 曾在装配 `memoryService = createMemoryService({ listKnownWorkspaces })` 后，
+在 `ServiceCollection.register` 处又调用了无参 `createMemoryService()`，导致本 spec 的标签反查
+在真实 Host 上未生效。现改为注册同一已配置实例，并由自部署 Web 记忆详情查看器验收标签显示。
