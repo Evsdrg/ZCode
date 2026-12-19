@@ -79,6 +79,26 @@ describe("web platform boundary", () => {
     expect(platform.canOpenLocalFiles).toBe(false);
   });
 
+  it("只有显式注入 setReplyLanguage 才提供平台方法，手机远控缺席", async () => {
+    let saved: string | undefined;
+    const selfHosted = createWebPlatform({
+      setReplyLanguage: async (language) => {
+        saved = language;
+      },
+    });
+    expect(selfHosted.setReplyLanguage).toBeTypeOf("function");
+    await selfHosted.setReplyLanguage?.(" English ");
+    expect(saved).toBe(" English ");
+    // 默认（手机远控/旧形态）不写桩，UI 继续显示本地桌面提示。
+    expect(createWebPlatform().setReplyLanguage).toBeUndefined();
+    const phoneRemote = createWebPlatform({
+      externalWebRemoteControlProxy: {
+        requestPlatformMethod: async () => undefined,
+      } as unknown as WebRemoteControlPlatformProxy,
+    });
+    expect(phoneRemote.setReplyLanguage).toBeUndefined();
+  });
+
   it("手机远控不声明记忆详情能力，自部署 Web 与其它能力互不牵连", () => {
     const phoneRemoteProxy = {
       requestPlatformMethod: async () => undefined,

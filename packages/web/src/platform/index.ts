@@ -127,6 +127,11 @@ export function createWebPlatform(options?: {
    */
   logExport?: boolean;
   sshWorkspace?: boolean;
+  /**
+   * 自部署：server 即宿主机，回复语言写入本机 settingService。
+   * 桌面端走 Electron IPC，手机远控不传——保持平台方法缺席与本地桌面提示。
+   */
+  setReplyLanguage?: (language: string) => Promise<void>;
 }): IPlatformService {
   const platformProxy = options?.externalWebRemoteControlProxy;
   const relayStatusSource = options?.relayStatusSource;
@@ -159,6 +164,8 @@ export function createWebPlatform(options?: {
     // 自部署：server 打包日志并通过 `/api/logs/export` 回给浏览器下载。仅在 server 真的注册了
     // logExportService（server-info.capabilities.logExport）时声明，否则入口不该出现。
     ...(options?.logExport ? { canExportLogs: true } : {}),
+    // 自部署：server 持有本机 setting.json 与 Host 实时值，写入路径与桌面 Main 等价。
+    ...(options?.setReplyLanguage ? { setReplyLanguage: options.setReplyLanguage } : {}),
     // Web 端无法打开系统目录选择框
     selectDirectory: () => Promise.resolve(null),
     // Web 端无法打开系统文件选择框

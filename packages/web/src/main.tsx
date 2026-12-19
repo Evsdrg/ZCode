@@ -1966,6 +1966,12 @@ async function bootstrapWebApp() {
         : {}),
       sshWorkspace: bootstrap.sshWorkspace,
       ...(bootstrap.logExport === true ? { logExport: true } : {}),
+      // 自部署 server 同时承担 Desktop Main 的回复语言实时值 owner 职责：
+      // 写入 settingService 后由 server 同步 Host 内存，并广播 settings-changed 刷新本页快照。
+      setReplyLanguage: async (language) => {
+        // 空串是 RPC 侧的清除哨兵：JSON 会吞掉 undefined，server 的 normalizeSettingsPatch 负责删除字段。
+        await services.settingService.update({ replyLanguage: language.trim() });
+      },
     });
     document.title = "ZCode - Web + Server";
 

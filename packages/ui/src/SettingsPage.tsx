@@ -816,7 +816,11 @@ export function SettingsPage({
   const projectDirectory = useOptionalProjectDirectory();
   // SettingsPage 可能挂在远端 workspace 的 ServiceProvider 下；共享设置属于本机 Host，
   // 读写必须固定走本机 settingService，否则会写进远端 setting。
-  const { settings: sharedSettings, update: updateSharedSettings } = useSettings({
+  const {
+    settings: sharedSettings,
+    update: updateSharedSettings,
+    refresh: refreshSharedSettings,
+  } = useSettings({
     services: localHostServices,
   });
   const sourceManagement = localHostServices.sourceServerManagementService;
@@ -1990,6 +1994,7 @@ export function SettingsPage({
                                 handleModelIoFullRetentionEnabledChange
                               }
                               replyLanguage={sharedSettings?.replyLanguage}
+                              onReplyLanguageSaved={() => void refreshSharedSettings()}
                             />
                           ) : activeSection === "dataSync" ? (
                             isDesktop ? (

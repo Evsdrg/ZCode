@@ -37,6 +37,7 @@ import { createZCodeEndpointProxy } from "./zcodeEndpointProxy.js";
 import { createConfiguredBrowserExecutor } from "./browser/managedBrowserRouter.js";
 import { resolveHeadlessBrowserConfig } from "./browser/headlessBrowserConfig.js";
 import { createServerAutomationDispatchRuntime } from "./automationDispatch.js";
+import { createReplyLanguageSettingService } from "./replyLanguageSettingService.js";
 
 async function main(): Promise<void> {
   // 自部署没有 Desktop Main 下发产品版本，Agent 会回退到 CLI 内部版本并写入来源头。
@@ -102,7 +103,14 @@ async function main(): Promise<void> {
   // service 同时触发，后到者会撞 busy_timeout 报 `database is locked`，启动失败。上游
   // createServerHostServices 内部就是这么先 migrateApplicationStorage 再装配的。这里走 local 语义
   //（hostId 省略），与 Electron Local Host 一致；迁移完成后各 repo 的 ensureReady 会直接快速返回。
-  await migrateApplicationStorage(await settingService.get());
+  const initialSettings = await settingService.get();
+  await migrateApplicationStorage(initialSettings);
+  // 回复语言：自部署 server 同时承担 Desktop Main 的实时值 owner 职责。
+  // 包装 base settingService，在 update 成功后再更新内存，供 Host 的 resolveReplyLanguage 同步读取。
+  const replyLanguageSettings = createReplyLanguageSettingService(
+    settingService,
+    initialSettings.replyLanguage ?? null,
+  );
   // 自部署 WebUI 只是把 Electron 的 WebUI 拆到浏览器：服务与数据语义必须与 Electron Local Host
   // 完全一致。这里沿用 v3.14.3/v3.15.1 的 createLocalServices（宿主身份 = local），
   // 不采用上游 3.16 的 createServerHostServices（它把 projectStorageHostId 设为
@@ -141,7 +149,8 @@ async function main(): Promise<void> {
     // 不再因 8MB inline 上限拒绝大音视频。
     mediaPreviewLeaseStore,
     topicResourceRelayChannel: (request) => topicResourcePeers.getChannel(request),
-    settingService,
+    settingService: replyLanguageSettings.settingService,
+    resolveReplyLanguage: replyLanguageSettings.resolveReplyLanguage,
     setWorkspaceProjection,
     prepareLegacyAccountConnections,
     zcodeBuiltinProviderConfigFilePath,

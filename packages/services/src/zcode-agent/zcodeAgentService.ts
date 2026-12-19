@@ -1170,7 +1170,7 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
   }) => Promise<SubagentRuntimeConfig>;
   /**
    * Agent 回复语言（同步、只读内存，null 为未设置），应答 CLI 的 session/readReplyLanguage。
-   * 只有 Desktop Host 注入（值由 Main 持有并推送）；未注入的 Host（远端、Web）回答 null。
+   * Desktop Host 与自部署 server Host 注入（值由宿主内存持有）；未注入的 Host（远端、手机远控）回答 null。
    */
   resolveReplyLanguage?: () => string | null;
   sessionRuntimePreferencesAuthority?: "local" | "external";

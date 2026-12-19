@@ -245,3 +245,55 @@ identity scope 标签反查实际未生效。现改为注册同一实例。
 - `packages/web/src/platform/contract.test.ts`：自部署 Web 声明 `canViewProjectMemories`，
   手机远控（`externalWebRemoteControlProxy`）不声明，且与其它能力互不牵连。
 - 组件级验收走隔离实例的浏览器实测（本仓库 App 业务单测已退役）。
+
+## 2026-12-19 回复语言设置解锁
+
+自部署 Web 的「行为与工具」设置此前显示「回复语言仅支持在本地桌面端设置，请前往本地桌面端的
+"行为与工具"设置。」，原因是 `ReplyLanguageSetting` 以 `platform.setReplyLanguage` 是否存在判定，
+而自部署 `createWebPlatform` 没有实现该方法。底层能力实际已具备：server 进程就是宿主机，
+`settingService.update` 能持久化 `replyLanguage`，Host 侧 `zcodeAgentService` 已有
+`resolveReplyLanguage` 应答 `session/readReplyLanguage`，只差实时值 owner 与平台方法接线。
+
+修复：
+
+- 新增 `packages/server/src/replyLanguageSettingService.ts`：启动时从 `setting.json` 读初值，
+  包装 base `ISettingService`，仅在 `settingService.update` 成功且 patch 含 `replyLanguage` 后
+  更新内存（空值清除为 `null`），写失败不改变实时值；其余设置服务方法原样透传。
+- `normalizeSettingsPatch` 把 `replyLanguage` 的空串哨兵归一为 `undefined`（RPC JSON 会吞掉
+  `undefined`），合并后从 `setting.json` 删除字段，与桌面端清空语义一致。
+- `packages/server/src/entry-http.ts` 把包装后的 `settingService` 交给 `createLocalServices`，
+  并注入 `resolveReplyLanguage`，与 Desktop Main 的语义一致。
+- `createWebPlatform` 新增可选 `setReplyLanguage` 选项（仅自部署 `packages/web/src/main.tsx`
+  传入，写 `services.settingService.update({ replyLanguage })`；手机远控不传）。
+- `ReplyLanguageSetting` 保存成功后调用 `onSaved`，`SettingsPage` 用 `refreshSharedSettings()`
+  刷新本机设置快照；`settings-changed` 广播仍按原路径刷新其它连接。
+
+### 状态所有者
+
+- 持久化值：server `settingService` 写入 `setting.json`（与桌面 `mainSettingService` 对齐）。
+- 实时值：自部署 server 进程内 `createReplyLanguageSettingService` 闭包，Host 的
+  `resolveReplyLanguage` 同步读取；桌面端仍由 Main 内存持有并经 `reply-language-changed` 推送。
+- 平台能力：`IPlatformService.setReplyLanguage`（可选方法，存在性即能力声明）。
+
+### 不变量
+
+1. 只有 `settingService.update` 成功后才更新实时值；写盘失败或校验失败时 Host 继续返回旧值。
+2. 手机远控（`externalWebRemoteControlProxy`）不提供 `setReplyLanguage`，保持本地桌面提示。
+3. 直接修改 `setting.json` 的 `replyLanguage` 仍需重启自部署 server 才更新实时值（与桌面一致）。
+4. 桌面端 Electron IPC 路径不受影响。
+
+### 验收场景
+
+1. 自部署 Web → 设置 → 行为与工具 → 回复语言显示输入框，不再出现本地桌面提示。
+2. 输入 `English` 并失焦：`setting.json` 出现 `replyLanguage: "English"`，刷新页面后输入框仍显示；
+   清空后字段删除。
+3. 手机远控仍显示本地桌面提示，不发起写入。
+4. Host 对 `session/readReplyLanguage` 返回最近一次成功保存的值；写入失败保持旧值。
+
+### 测试
+
+- `packages/server/test/replyLanguageSettingService.test.ts`：初值归一、写入成功更新、空值清除、
+  写失败不更新、其余方法透传。
+- `packages/web/src/platform/contract.test.ts`：仅显式注入 `setReplyLanguage` 时提供平台方法，
+  默认与手机远控缺席。
+- 隔离实例浏览器实测输入框保存、`setting.json` 落盘与刷新后回显。

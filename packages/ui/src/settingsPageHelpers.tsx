@@ -800,11 +800,18 @@ export function GeneralSectionContent({
 }
 
 /**
- * Agent 回复语言（docs/i18n/agent-reply-language.md）。值由 Main 持有：经 platform.setReplyLanguage
- * 写入，Main 写盘后广播 settings-changed，`value` 随本机设置快照刷新。失焦或回车保存，Esc 恢复。
+ * Agent 回复语言（docs/i18n/agent-reply-language.md）。值由宿主持有：桌面端经
+ * platform.setReplyLanguage → Main 写盘并广播 settings-changed；自部署 Web 经同一平台方法
+ * 写 server settingService，保存后由 onSaved 刷新本机设置快照。失焦或回车保存，Esc 恢复。
  * Web 远控没有这个平台方法，不写本机设置，只显示本机提示。
  */
-function ReplyLanguageSetting({ value = "" }: { value?: string }) {
+function ReplyLanguageSetting({
+  value = "",
+  onSaved,
+}: {
+  value?: string;
+  onSaved?: () => void;
+}) {
   const { intl } = useZCodeIntl();
   const platform = usePlatform();
   const [draft, setDraft] = useState(value);
@@ -821,6 +828,7 @@ function ReplyLanguageSetting({ value = "" }: { value?: string }) {
     if (next === value) return;
     try {
       await platform.setReplyLanguage?.(next);
+      onSaved?.();
     } catch (error) {
       setDraft(value);
       logger.warn("[settings] 保存回复语言失败", { error: String(error) });
@@ -888,6 +896,7 @@ export function AgentBehaviorSectionContent({
   onAskUserQuestionAutoResolutionEnabledChange = async () => {},
   onModelIoFullRetentionEnabledChange = async () => {},
   replyLanguage,
+  onReplyLanguageSaved,
 }: {
   toolSearchMode?: AppToolSearchMode;
   onToolSearchModeChange: (mode: AppToolSearchMode) => Promise<void>;
@@ -907,8 +916,10 @@ export function AgentBehaviorSectionContent({
   onZCodeInteractionBehaviorChange: (behavior: ZCodeInteractionBehavior) => Promise<void>;
   onAskUserQuestionAutoResolutionEnabledChange?: (enabled: boolean) => Promise<void>;
   onModelIoFullRetentionEnabledChange?: (enabled: boolean) => Promise<void>;
-  /** 本机设置快照里的 Agent 回复语言；写入走 Main（见 ReplyLanguageSetting）。 */
+  /** 本机设置快照里的 Agent 回复语言；写入走 platform.setReplyLanguage（见 ReplyLanguageSetting）。 */
   replyLanguage?: string;
+  /** 自部署 Web 保存后刷新设置快照；桌面端由 Main 广播 settings-changed 刷新。 */
+  onReplyLanguageSaved?: () => void;
 }) {
   const { intl } = useZCodeIntl();
   const hasServices = Boolean(useOptionalServices());
@@ -1007,7 +1018,7 @@ export function AgentBehaviorSectionContent({
       </SettingsGroupCard>
 
       <SettingsGroupCard>
-        <ReplyLanguageSetting value={replyLanguage} />
+        <ReplyLanguageSetting value={replyLanguage} onSaved={onReplyLanguageSaved} />
         <SettingsRow
           searchId="settings.zcodeInteractionBehavior"
           label={intl.formatMessage({ id: "settings.zcodeInteractionBehavior" })}

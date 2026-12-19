@@ -16,11 +16,11 @@
 - 位置：设置 › 行为与工具，第二组第一行。单行输入框，最多 256 个字符（`REPLY_LANGUAGE_MAX_LENGTH`）。
 - 失焦或回车时保存；输入法组字中的回车不提交。Esc 恢复已保存的值。保存前去掉首尾空格；值没变不发请求；空值表示清除，`setting.json` 里删除该字段。
 - 保存失败：弹 toast，输入框恢复已保存的值。
-- 只有 Desktop 本机显示输入框。Web 远控（含手机）显示"请在本机设置"的提示，不发起写入。
+- Desktop 本机与自部署 Web（Web + Server，server 即宿主机）显示输入框。Web 远控（含手机）显示"请在本机设置"的提示，不发起写入。
 
 ## 唯一来源与拉取时机
 
-每个窗口有自己的 Local Host（[runtime 边界](../agents/runtime-boundaries.md)）。值由 Main 持有并推送给所有窗口的 Host，否则只有发起保存的窗口能拿到新值。
+桌面端每个窗口有自己的 Local Host（[runtime 边界](../agents/runtime-boundaries.md)）。值由 Main 持有并推送给所有窗口的 Host，否则只有发起保存的窗口能拿到新值；自部署 Web 的 server 进程同时承担该职责（见下文）。
 
 ```text
 设置页输入框 ──失焦 / 回车──► platform.setReplyLanguage(raw)（IPC zcode:set-reply-language）
@@ -48,17 +48,23 @@ CLI 主线程 collectInputAttachments（轮首 / 完整工具批次后 / 纯文�
 - "已经公告过什么"只看历史，冷恢复不需要额外状态。
 - `ZCODE_CLIENT_LANGUAGE`（spawn 时注入，用于 `X-Client-Language`）跟随界面语言，与回复语言无关。
 
+### 自部署 Web（Web + Server）
+
+- 自部署没有 Electron Main，server 进程同时承担 Desktop Main 的实时值 owner 职责：启动时从 `setting.json` 读初值，包装 base `settingService`，在 `update` 成功后再更新内存；Host 的 `resolveReplyLanguage` 同步读取该值。
+- 设置页经 `createWebPlatform({ setReplyLanguage })` 调 `services.settingService.update({ replyLanguage })`，保存后 `SettingsPage` 调 `refreshSharedSettings()` 刷新本机设置快照；`settings-changed` 广播与桌面一致。
+- 手机远控没有 `setReplyLanguage` 平台方法，继续显示本地桌面提示，不写本机设置。
+
 ## Host 应答
 
 | Host                                                                       | 应答                     | 依据                                                                                                   |
 | -------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------ |
 | Desktop 本机 Window Host（含手机连本机工作区、本机 Bot、自动化、Off-Peak） | Host 内存里的值或 `null` | 由 Main 经 InitLocal 与 `reply-language-changed` 推送                                                  |
 | R3 SSH/WSL/Docker Source Server daemon                                     | `{ language: null }`     | 设置页只写本机 `setting.json`；远端读自己的文件会和设置页不一致（Memory 开关出过同样的问题），暂不支持 |
-| Web + Server                                                               | `{ language: null }`     | Web 不提供输入框                                                                                       |
+| Web + Server（自部署）                                                     | Host 内存里的值或 `null` | server 从 `setting.json` 读初值，`settingService.update` 成功后更新内存                                |
 | 旧版 desktop-attached stdio 远端                                           | `{ language: null }`     | 同上                                                                                                   |
 
-依赖注入：只有 Desktop Host 给 `createLocalServices` 注入 `resolveReplyLanguage`，`zcodeAgentService` 用它应答。
-没有注入的 Host 一律回答 `null`，不读 `setting.json`。
+依赖注入：Desktop Host 与自部署 server Host 给 `createLocalServices` 注入 `resolveReplyLanguage`，`zcodeAgentService` 用它应答。
+没有注入的 Host（远端 Source、手机远控）一律回答 `null`，不读 `setting.json`。
 
 ## 协议
 
@@ -100,12 +106,13 @@ Maintain full orthographic correctness for <Language>, including all required di
 
 ## 已知限制
 
-- R3 远端、Web + Server 暂不支持，模型按对话语言回复。后续可按 dynamic workflow 用户模式的方式把设置同步到远端 Host 内存，CLI 仍然拉取。
+- R3 远端暂不支持，模型按对话语言回复。后续可按 dynamic workflow 用户模式的方式把设置同步到远端 Host 内存，CLI 仍然拉取。自部署 Web + Server 已支持，设置写 server 的 `setting.json`，Host 实时值由 server 内存持有。
 - 同一台 Desktop 的所有会话共用一个回复语言；手机连本机工作区时用 Desktop 的设置。
-- 直接手改 `setting.json` 的 `replyLanguage` 要重启 App 才生效：实时值只来自 Main 内存。
+- 直接手改 `setting.json` 的 `replyLanguage` 要重启 App（桌面端）或自部署 server 才生效：实时值只来自宿主内存。
 
 ## 验证
 
 - CLI：`apps/zcode-cli/packages/core/tests/runtime-context-announcements.test.ts`（首次公告、不重复、工具批次后重读、失败跳过、`null` 清除、subagent 不读、顺序、转义、反解往返、compaction 重述与清除不重述、标题规则）；`apps/zcode-cli/packages/bootstrap/tests/reply-language-reader.test.ts`（请求参数与超时、`null` 映射、错误原样抛给 core）。
 - E2E：`packages/desktop/test/e2e/conversation-session/context/conversation-session-reply-language.test.ts`（RL01–RL09，non-MCS 与 MCS 两种投影各一遍），设置入口见 `packages/desktop/test/e2e/settings/agent/settings-agent-behavior-reply-language.test.ts`（SAB04）；两者已转正。RL 在 `conversation-session/**` 下，随 CI 的 conversation-session 清单运行；SAB04 不在 CI 清单里；两者都没有做 Docker 准入。已转正的 `settings/agent/settings-agent-behavior.test.ts`（SAB01/SAB03）同步覆盖这一行的分类清单与布局。
+- 自部署 Web：`packages/server/test/replyLanguageSettingService.test.ts`（初值、写入成功更新/失败不更新、空值清除、透传）与 `packages/web/src/platform/contract.test.ts`（仅注入 `setReplyLanguage` 时提供平台方法，手机远控缺席）；隔离实例浏览器验收确认输入框保存后 `setting.json` 更新并刷新界面。
 - Web 远控：浏览器验收，确认显示本机提示（深浅主题）。

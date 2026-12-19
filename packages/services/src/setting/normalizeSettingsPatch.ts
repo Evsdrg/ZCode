@@ -24,6 +24,13 @@ export function normalizeSettingsPatch(patch: Partial<AppSettings>): Partial<App
       trimmedTerminalFontFamily.length > 0 ? trimmedTerminalFontFamily : undefined;
   }
 
+  if ("replyLanguage" in normalizedPatch && typeof normalizedPatch.replyLanguage === "string") {
+    // 回复语言清空需要删除字段：RPC 会吞掉 undefined，设置页以空串作为清除哨兵。
+    const trimmedReplyLanguage = normalizedPatch.replyLanguage.trim();
+    normalizedPatch.replyLanguage =
+      trimmedReplyLanguage.length > 0 ? trimmedReplyLanguage : undefined;
+  }
+
   if ("integratedTerminalShell" in normalizedPatch) {
     const selection = normalizedPatch.integratedTerminalShell;
     if (selection?.mode === "auto") {
