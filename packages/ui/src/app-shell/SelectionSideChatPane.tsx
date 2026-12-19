@@ -9,6 +9,7 @@ import { V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 export const SelectionSideChatPane = memo(function SelectionSideChatPane({
   tab,
   focused,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onOpenCodeViewer,
   onOpenFileLink,
@@ -16,6 +17,7 @@ export const SelectionSideChatPane = memo(function SelectionSideChatPane({
 }: {
   tab: SelectionSideChatPaneTab;
   focused: boolean;
+  supportsEmbeddedBrowser?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   onOpenFileLink?: (target: MessageFileLinkTarget) => void;
@@ -42,6 +44,7 @@ export const SelectionSideChatPane = memo(function SelectionSideChatPane({
         selectionSideChat
         focused={focused}
         telemetryVisible={focused}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         workspacePath={tab.workspacePath}
         workspaceIdentity={tab.workspaceIdentity}
         remoteSessionId={tab.remoteSessionId}

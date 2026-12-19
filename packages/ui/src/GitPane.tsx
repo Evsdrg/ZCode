@@ -63,7 +63,6 @@ export function GitPane({
   reviewSource,
   workspacePath,
   gitState,
-  isDesktop,
   selectedSourceId,
   fileChangeFindActiveIndex,
   fileChangeFindNavigationRequestId,
@@ -81,7 +80,6 @@ export function GitPane({
   workspaceIdentity?: string;
   workspaceRemoteSessionId?: string;
   gitState: GitPaneRepositoryState;
-  isDesktop?: boolean;
   selectedSourceId: GitChangeSourceId;
   fileChangeFindActiveIndex: number;
   fileChangeFindNavigationRequestId: number;
@@ -102,7 +100,6 @@ export function GitPane({
     workspaceRemoteSessionId,
   });
   const fileActions = useFileContextActions({
-    canOpenLocalFileManager: Boolean(isDesktop),
     isRemoteWorkspace:
       Boolean(workspaceRemoteSessionId || workspaceIdentity?.trim()) ||
       workspaceOpenTarget.isRemoteWorkspace,

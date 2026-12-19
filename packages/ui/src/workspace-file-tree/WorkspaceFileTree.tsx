@@ -93,6 +93,7 @@ export function WorkspaceFileTree({
   revealPath,
   temporaryExternalDirectory = false,
   canOpenLocalFileManager = false,
+  supportsEmbeddedBrowser = true,
   activePreviewPath,
   onClose,
   onOpenBrowserUrl,
@@ -581,6 +582,7 @@ export function WorkspaceFileTree({
   const editorState = {
     workspaceRemoteSessionId,
     canOpenLocalFileManager,
+    supportsEmbeddedBrowser,
     installedEditors: availableEditors,
     isRemoteWorkspaceFileTree,
     remoteTarget,

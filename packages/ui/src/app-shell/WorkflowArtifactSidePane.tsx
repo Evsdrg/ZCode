@@ -44,10 +44,12 @@ const EMPTY_SUMMARIES: readonly WorkflowRunArtifactSummary[] = [];
 
 const WorkflowArtifactContent = memo(function WorkflowArtifactContent({
   tab,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onRevealFileInTree,
 }: {
   tab: WorkflowArtifactSidePaneTab;
+  supportsEmbeddedBrowser?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onRevealFileInTree?: (path: string) => void;
 }) {
@@ -117,6 +119,7 @@ const WorkflowArtifactContent = memo(function WorkflowArtifactContent({
           metadataLoading={metadataLoading}
           tab={tab}
           theme={theme}
+          supportsEmbeddedBrowser={supportsEmbeddedBrowser}
           {...(onOpenBrowserUrl === undefined ? {} : { onOpenBrowserUrl })}
           {...(onRevealFileInTree === undefined ? {} : { onRevealFileInTree })}
         />
@@ -134,6 +137,7 @@ function WorkflowArtifactView({
   metadataLoading,
   tab,
   theme,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onRevealFileInTree,
 }: {
@@ -142,6 +146,7 @@ function WorkflowArtifactView({
   metadataLoading: boolean;
   tab: WorkflowArtifactSidePaneTab;
   theme: Theme;
+  supportsEmbeddedBrowser?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onRevealFileInTree?: (path: string) => void;
 }) {
@@ -323,6 +328,7 @@ function WorkflowArtifactView({
           objectUrl={bytesState.objectUrl}
           resolvedTheme={resolveTheme(theme)}
           theme={theme}
+          supportsEmbeddedBrowser={supportsEmbeddedBrowser}
           version={version}
           {...(localSourcePath === undefined ? {} : { localSourcePath })}
           {...(onOpenBrowserUrl === undefined ? {} : { onOpenBrowserUrl })}
@@ -418,10 +424,12 @@ function ArtifactVersionStepper({
  */
 export const WorkflowArtifactSidePane = memo(function WorkflowArtifactSidePane({
   tab,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onRevealFileInTree,
 }: {
   tab: WorkflowArtifactSidePaneTab;
+  supportsEmbeddedBrowser?: boolean;
   /** html 产物的「在浏览器中打开」。 */
   onOpenBrowserUrl?: (url: string) => void;
   /** 「在工作区显示」：复用既有的文件树 reveal（与 Git 面板同一条路径）。 */
@@ -440,6 +448,7 @@ export const WorkflowArtifactSidePane = memo(function WorkflowArtifactSidePane({
     <V4PaneConversationProvider scope={scope}>
       <WorkflowArtifactContent
         tab={tab}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         {...(onOpenBrowserUrl === undefined ? {} : { onOpenBrowserUrl })}
         {...(onRevealFileInTree === undefined ? {} : { onRevealFileInTree })}
       />

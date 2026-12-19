@@ -72,3 +72,41 @@ export function shouldOpenFallbackWorkspaceAfterCreate(
 export function isProviderStartupSyncPending(state: ProviderStartupSyncState): boolean {
   return !state.providerFamilyDomainMigrationComplete || !state.modelSelectionViewHydrated;
 }
+
+/**
+ * 自部署 Web 与桌面共享、手机远控排除的壳层门控判定。
+ *
+ * 这些判定原先散落为 `isDesktop` 判断，导致普通 Web 被一并挡掉；集中为纯函数后，
+ * `WorkspaceShellLayout` / `Root` 只消费结果，回归测试可直接锁定平台矩阵。
+ */
+
+/** 草稿态是否渲染统一 WorkspaceHeader：手机远控无 active task 时不渲染桌面 chrome。 */
+export function shouldRenderWorkspaceHeader(params: {
+  activeTaskId: string | null;
+  isWebRemoteControlShell: boolean;
+}): boolean {
+  return params.activeTaskId !== null || !params.isWebRemoteControlShell;
+}
+
+/** 远程工作区重连是否保留已选会话：手机远控仍按 replayable 入口初始化草稿。 */
+export function shouldRestoreRemoteWorkspaceSelection(params: {
+  isWebRemoteControlRoot: boolean;
+  restoreSelection?: boolean;
+  selectedTask?: string | null;
+}): boolean {
+  return (
+    !params.isWebRemoteControlRoot &&
+    params.restoreSelection === true &&
+    Boolean(params.selectedTask)
+  );
+}
+
+/** 侧栏 pane 是否启用启动恢复与远端会话校验：手机远控保持关闭。 */
+export function shouldEnablePaneSessionRestore(isWebRemoteControlShell: boolean): boolean {
+  return !isWebRemoteControlShell;
+}
+
+/** 完成态 PPTX 是否自动打开预览：手机远控保持关闭。 */
+export function shouldAutoOpenAssistantPptx(isWebRemoteControlShell: boolean): boolean {
+  return !isWebRemoteControlShell;
+}

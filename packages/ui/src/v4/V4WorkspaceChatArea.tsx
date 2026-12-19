@@ -67,6 +67,7 @@ export interface V4WorkspaceChatAreaProps {
   foregroundEnabled?: boolean;
   remoteSessionId?: string;
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
   /** primary pane 绑定的 CLI session（既有选择态 activeTaskId）；null = draft。 */
   sessionId: string | null;
   activeSelectionSideChatSessionId?: string | null;
@@ -143,6 +144,7 @@ export function V4WorkspaceChatArea({
   foregroundEnabled = true,
   remoteSessionId,
   compactForRemoteControl = false,
+  supportsEmbeddedBrowser,
   sessionId,
   activeSelectionSideChatSessionId = null,
   provider,
@@ -265,6 +267,7 @@ export function V4WorkspaceChatArea({
       ...(remoteSessionId ? { remoteSessionId } : {}),
       isDesktop,
       compactForRemoteControl,
+      supportsEmbeddedBrowser,
       readOnly,
       readOnlyReason,
       allowEscapeStopOutsidePane,
@@ -315,6 +318,7 @@ export function V4WorkspaceChatArea({
       remoteSessionId,
       isDesktop,
       compactForRemoteControl,
+      supportsEmbeddedBrowser,
       readOnly,
       readOnlyReason,
       allowEscapeStopOutsidePane,

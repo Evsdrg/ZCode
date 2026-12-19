@@ -108,7 +108,7 @@ import {
   SettingsSearchTargetContext,
   type SettingsSearchId,
 } from "@/settings-search/index.js";
-import { resolveComputerUseAvailability } from "@/settings/computerUseAvailability.js";
+import { resolveComputerUseHostAvailability } from "@/settings/computerUseAvailability.js";
 import { MigrationSection } from "@/settings/MigrationSection.js";
 import { SETTINGS_FRAME_CONTENT_CLASSNAME } from "@/settings/SettingsPageParts.js";
 import {
@@ -1639,10 +1639,11 @@ export function SettingsPage({
                     tray: Boolean(isWindowsDesktop || isLinuxDesktop),
                     notWindows: !isWindowsDesktop,
                     macDesktop: Boolean(isDesktop && isMacDesktop),
-                    computerUse: resolveComputerUseAvailability({
+                    computerUse: resolveComputerUseHostAvailability({
                       isDesktop: Boolean(isDesktop),
                       isMacDesktop: Boolean(isMacDesktop),
                       isWindowsDesktop: Boolean(isWindowsDesktop),
+                      hostPlatform: effectiveHostPlatform,
                       remoteSessionId: activeWorkspaceTab?.remoteSessionId,
                       remoteTarget: activeWorkspaceTab?.remoteTarget,
                       workspaceIdentity: activeWorkspaceIdentity,
@@ -2178,6 +2179,7 @@ export function SettingsPage({
                               isDesktop={Boolean(isDesktop)}
                               isMacDesktop={Boolean(isMacDesktop)}
                               isWindowsDesktop={Boolean(isWindowsDesktop)}
+                              hostPlatform={effectiveHostPlatform}
                               isWebRemoteControl={isWebRemoteControl}
                               initialTab={pluginTab}
                               initialScopeKey={pluginScopeKey}
@@ -2196,6 +2198,7 @@ export function SettingsPage({
                               key={`mcp:${settingsSectionNavigationVersion}`}
                               mode="mcp"
                               initialScopeKey={pluginScopeKey}
+                              hostPlatform={effectiveHostPlatform}
                               isWebRemoteControl={isWebRemoteControl}
                               workspacePath={activeWorkspacePath}
                               workspaceIdentity={activeWorkspaceIdentity}

@@ -36,7 +36,10 @@ function resolveFileManagerOpenPath(target: FileContextActionTarget): string {
 export function useFileContextActions(options: FileContextActionOptions = {}) {
   const platform = usePlatform();
   const { intl } = useZCodeIntl();
-  const canOpenLocalFileManager = Boolean(options.canOpenLocalFileManager);
+  // 调用方未显式声明时回退到平台能力位；openInFileManager 是必需方法，Web 平台也有
+  // 恒失败桩，不能按方法存在性判断。自部署 Web 已声明 canOpenLocalFiles=true。
+  const canOpenLocalFileManager =
+    options.canOpenLocalFileManager ?? platform.canOpenLocalFiles === true;
   const isRemoteWorkspace = Boolean(options.isRemoteWorkspace);
   const remoteTarget = options.remoteTarget;
   const workspaceIdentity = options.workspaceIdentity;

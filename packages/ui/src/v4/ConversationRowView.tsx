@@ -1707,6 +1707,7 @@ const AssistantTextRowView = memo(function AssistantTextRowView({
             autoOpenPptxKey={previewCardsAutoOpenKey}
             onAutoOpenPptx={context.onAutoOpenAssistantPptx}
             compactForRemoteControl={context.compactForRemoteControl}
+            supportsEmbeddedBrowser={context.supportsEmbeddedBrowser}
           />
         </div>
       ) : null}

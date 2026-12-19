@@ -11,6 +11,7 @@ export interface WorkspaceFileTreeProps {
   revealPath?: string;
   temporaryExternalDirectory?: boolean;
   canOpenLocalFileManager?: boolean;
+  supportsEmbeddedBrowser?: boolean;
   activePreviewPath?: string | null;
   onClose?: () => void;
   onOpenBrowserUrl?: (url: string) => void;
@@ -42,6 +43,7 @@ export interface WorkspaceFileTreeContextMenuLabels {
 export interface WorkspaceFileTreeEditorState {
   workspaceRemoteSessionId?: string;
   canOpenLocalFileManager: boolean;
+  supportsEmbeddedBrowser: boolean;
   installedEditors: EditorInfo[];
   isRemoteWorkspaceFileTree: boolean;
   remoteTarget?: OpenInEditorRemoteTarget;

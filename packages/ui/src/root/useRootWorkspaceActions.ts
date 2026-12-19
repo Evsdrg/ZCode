@@ -615,15 +615,12 @@ export function useRootWorkspaceActions({
         }
 
         if (!isCurrent()) return;
-        // 项目模型迁移后，单独 addTab 不再赋予项目归属。桌面目录入口必须先由
-        // Host 原子复用/创建项目，再初始化草稿，不能沿用该目录的旧草稿归属。
-        let projectId: string | undefined;
-        if (isDesktop) {
-          if (!services.projectService) throw new Error("project.service-unavailable");
-          projectId = (
-            await services.projectService.saveProject({ roots: [path], reuseExistingRoot: true })
-          ).id;
-        }
+        // 项目模型迁移后，单独 addTab 不再赋予项目归属。桌面与自部署 Web 的目录入口
+        // 都必须先由 Host 原子复用/创建项目，再初始化草稿，不能沿用该目录的旧草稿归属。
+        if (!services.projectService) throw new Error("project.service-unavailable");
+        const projectId = (
+          await services.projectService.saveProject({ roots: [path], reuseExistingRoot: true })
+        ).id;
         if (!isCurrent()) return;
         // 桌面端：检查是否已有其他窗口打开了该目录，如果是则激活该窗口对应 tab
         const result = activateOtherWindow
@@ -655,7 +652,6 @@ export function useRootWorkspaceActions({
       platform,
       requestConfirmation,
       services.projectService,
-      isDesktop,
       startDraftInWorkspace,
       tabStoreApi,
     ],

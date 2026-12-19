@@ -73,6 +73,7 @@ export function WorkspaceFileTreeRowView({
   gitStatusLabelByStatus,
   contextMenuLabels,
   canOpenLocalFileManager,
+  supportsEmbeddedBrowser = true,
   installedEditors,
   isRemoteWorkspaceFileTree,
   remoteTarget,
@@ -95,6 +96,7 @@ export function WorkspaceFileTreeRowView({
   gitStatusLabelByStatus: WorkspaceFileGitStatusLabels;
   contextMenuLabels: WorkspaceFileTreeContextMenuLabels;
   canOpenLocalFileManager: boolean;
+  supportsEmbeddedBrowser?: boolean;
   installedEditors: EditorInfo[];
   isRemoteWorkspaceFileTree: boolean;
   remoteTarget?: OpenInEditorRemoteTarget;
@@ -157,6 +159,7 @@ export function WorkspaceFileTreeRowView({
   const canOpenInBrowser =
     !isDeletedFile &&
     !isRemoteWorkspaceFileTree &&
+    supportsEmbeddedBrowser &&
     Boolean(onOpenBrowserUrl) &&
     isWorkspaceFileTreeHtmlFile(row);
   const handleRowClick = (event: MouseEvent<HTMLDivElement>) => {

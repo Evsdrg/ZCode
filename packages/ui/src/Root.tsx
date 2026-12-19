@@ -131,6 +131,7 @@ import {
 } from "@/v4/telemetry/ConversationTelemetryAttachment.js";
 import { installConversationTelemetryParityE2EBridge } from "@/v4/telemetry/conversationTelemetryParityE2E.js";
 import { useSourceServerUpdateNotifications } from "@/root/sourceServerUpdateNotifications.js";
+import { shouldRestoreRemoteWorkspaceSelection } from "@/lib/rootStartupGate.js";
 import type {
   DeviceAdditionResult,
   DeviceAdditionReturnTarget,
@@ -781,17 +782,24 @@ function RootInner({
       restoreSelection?: boolean;
       projectId?: string | null;
     }) => {
-      // 桌面重连只恢复连接，不得把已选会话覆盖成草稿；手机仍沿用 replayable 入口。
+      // 桌面与自部署 Web 重连只恢复连接，不得把已选会话覆盖成草稿；
+      // 手机远控仍沿用 replayable 入口，按原项目初始化草稿。
       const selectedTask = useZCodeSessionStore
         .getState()
         .getWorkspaceState(workspacePath, workspaceIdentity).activeTaskId;
-      if (!isDesktop || !restoreSelection || !selectedTask) {
+      if (
+        !shouldRestoreRemoteWorkspaceSelection({
+          isWebRemoteControlRoot,
+          restoreSelection,
+          selectedTask,
+        })
+      ) {
         if (projectId !== undefined)
           logger.info("[Root] 按原项目初始化远程草稿", { workspaceIdentity, projectId });
         startDraftInWorkspace(workspacePath, workspaceIdentity, { projectId });
       }
     },
-    [isDesktop, startDraftInWorkspace],
+    [isWebRemoteControlRoot, startDraftInWorkspace],
   );
 
   const {

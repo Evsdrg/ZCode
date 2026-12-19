@@ -14,6 +14,7 @@ export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
   tab,
   focused,
   compactForRemoteControl = false,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onOpenCodeViewer,
   onOpenFileLink,
@@ -23,6 +24,7 @@ export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
   tab: SubagentSessionSidePaneTab;
   focused: boolean;
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   onOpenFileLink?: (target: MessageFileLinkTarget) => void;
@@ -48,6 +50,7 @@ export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
         readOnly
         allowWorkspaceFileRewind
         compactForRemoteControl={compactForRemoteControl}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         focused={focused}
         telemetryVisible={focused}
         workspacePath={tab.workspacePath}

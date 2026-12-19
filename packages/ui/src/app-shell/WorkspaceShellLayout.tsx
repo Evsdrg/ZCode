@@ -112,6 +112,11 @@ import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { getPathLeaf, toFileUrl } from "@/lib/path.js";
 import { buildFileLinkLineFocus } from "@/lib/codeViewer.js";
 import { shouldOpenAssistantHtmlInBrowser } from "@/lib/assistantPreviewCards.js";
+import {
+  shouldAutoOpenAssistantPptx,
+  shouldEnablePaneSessionRestore,
+  shouldRenderWorkspaceHeader as shouldRenderWorkspaceHeaderForLayout,
+} from "@/lib/rootStartupGate.js";
 import { setWorkspaceSidebarResizeActive } from "@/lib/workspaceSidebarResizeState.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import {
@@ -580,9 +585,11 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
     activeSessionId: activeTaskId,
     draftFocusVersion: workspaceShellZCodeState.draftFocusVersion,
     enabled: !isWebRemoteControlShell,
-    restoreOnStartup: Boolean(isDesktop && restorePaneSession),
+    restoreOnStartup: shouldEnablePaneSessionRestore(isWebRemoteControlShell) && restorePaneSession,
     selectSession: (sessionId) => handleSelectTask(workspaceAbsPath, sessionId, workspaceIdentity),
-    lookupSession: isDesktop ? lookupPaneSession : undefined,
+    lookupSession: shouldEnablePaneSessionRestore(isWebRemoteControlShell)
+      ? lookupPaneSession
+      : undefined,
     onSessionMissing: () => handleStartDraftInWorkspace(workspaceAbsPath, workspaceIdentity),
   });
   const workspaceShellRef = useRef<HTMLDivElement | null>(null);
@@ -1855,6 +1862,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
               workspaceIdentity: target.workspaceIdentity,
               workspaceRemoteSessionId: target.workspaceRemoteSessionId,
               compactForRemoteControl: isWebRemoteControlShell,
+              supportsEmbeddedBrowser,
             })
           ) {
             handleOpenBrowserUrl(toFileUrl(target.path));
@@ -2128,7 +2136,8 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   const shouldRenderMainViewHeader =
     workspaceMainView !== "automations" && workspaceMainView !== "plugin-store";
   const shouldRenderWorkspaceHeader =
-    shouldRenderMainViewHeader && (activeTaskId !== null || isDesktop);
+    shouldRenderMainViewHeader &&
+    shouldRenderWorkspaceHeaderForLayout({ activeTaskId, isWebRemoteControlShell });
   // 修复原因：ErrorBoundary resetKeys 的数组如果每次 render 都重新创建，
   // 即使 workspace/task 没变化也会在 React DevTools Components 轨道里持续表现为子树 props 变化。
   const workspaceOnlyResetKeys = useMemo(() => [workspaceKey], [workspaceKey]);
@@ -2414,6 +2423,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
                   workspaceIdentity={workspaceIdentity}
                   isDesktop={isDesktop === true}
                   compactForRemoteControl={isWebRemoteControlShell}
+                  supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                   sessionId={activeTaskId}
                   provider={activeTaskProvider ?? undefined}
                   onSessionCreated={handleV4SessionCreated}
@@ -2430,7 +2440,9 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
                   onOpenAutomationsMain={handleOpenAutomations}
                   onOpenCodeViewer={handleOpenCodeViewer}
                   onAutoOpenAssistantPptx={
-                    isDesktop && !isWebRemoteControlShell ? handleAutoOpenAssistantPptx : undefined
+                    shouldAutoOpenAssistantPptx(isWebRemoteControlShell)
+                      ? handleAutoOpenAssistantPptx
+                      : undefined
                   }
                   onOpenFileLink={handleOpenMarkdownFileLink}
                   onOpenBackgroundBash={handleOpenBackgroundBash}
@@ -2876,6 +2888,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
                                   isDesktop={isDesktop === true}
                                   remoteSessionId={workspaceRemoteSessionId}
                                   compactForRemoteControl={isWebRemoteControlShell}
+                                  supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                                   sessionId={activeTaskId}
                                   activeSelectionSideChatSessionId={
                                     activeSelectionSideChatSessionId
@@ -2899,7 +2912,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
                                   onOpenAutomationsMain={handleOpenAutomations}
                                   onOpenCodeViewer={handleOpenCodeViewer}
                                   onAutoOpenAssistantPptx={
-                                    isDesktop && !isWebRemoteControlShell
+                                    shouldAutoOpenAssistantPptx(isWebRemoteControlShell)
                                       ? handleAutoOpenAssistantPptx
                                       : undefined
                                   }

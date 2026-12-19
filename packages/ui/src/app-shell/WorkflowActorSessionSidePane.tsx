@@ -13,6 +13,7 @@ import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4Conversati
 interface WorkflowActorSessionSidePaneProps {
   tab: WorkflowActorSessionSidePaneTab;
   focused: boolean;
+  supportsEmbeddedBrowser?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   onOpenFileLink?: (target: MessageFileLinkTarget) => void;
@@ -56,6 +57,7 @@ function WorkflowActorNotStarted() {
 const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   tab,
   focused,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onOpenCodeViewer,
   onOpenFileLink,
@@ -98,6 +100,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
       allowWorkspaceFileRewind
       focused={focused}
       telemetryVisible={focused}
+      supportsEmbeddedBrowser={supportsEmbeddedBrowser}
       workspacePath={tab.workspacePath}
       workspaceIdentity={tab.workspaceIdentity}
       remoteSessionId={tab.remoteSessionId}
@@ -125,6 +128,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
 export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSidePane({
   tab,
   focused,
+  supportsEmbeddedBrowser,
   onOpenBrowserUrl,
   onOpenCodeViewer,
   onOpenFileLink,
@@ -143,6 +147,7 @@ export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSi
       <WorkflowActorSessionContent
         tab={tab}
         focused={focused}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         onOpenBrowserUrl={onOpenBrowserUrl}
         onOpenCodeViewer={onOpenCodeViewer}
         onOpenFileLink={onOpenFileLink}

@@ -157,6 +157,7 @@ function cleanMarkdownLinkTitle(title: string): string | null {
 
 export function shouldOpenAssistantHtmlInBrowser(params: {
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
   path: string;
   workspaceIdentity?: string;
   workspaceRemoteSessionId?: string;
@@ -164,6 +165,7 @@ export function shouldOpenAssistantHtmlInBrowser(params: {
   return (
     isAssistantPreviewHtmlPath(params.path) &&
     params.compactForRemoteControl !== true &&
+    params.supportsEmbeddedBrowser !== false &&
     !params.workspaceIdentity?.trim() &&
     !params.workspaceRemoteSessionId
   );

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   isComputerUseRemoteOrLinux,
   resolveComputerUseAvailability,
+  resolveComputerUseHostAvailability,
 } from "./computerUseAvailability.js";
 
 // Linux 电脑控制接通（阶段 5）：核心是让 availability 判定承认「宿主是本机 Linux 桌面」
@@ -44,6 +45,31 @@ describe("resolveComputerUseAvailability — Linux 桌面支持", () => {
     expect(
       resolveComputerUseAvailability({
         isLinuxDesktop: true,
+        remoteTarget: { kind: "ssh" } as never,
+      }),
+    ).toEqual({ kind: "remote-ssh", supported: false });
+  });
+});
+
+describe("resolveComputerUseHostAvailability — 搜索与插件页宿主平台推导", () => {
+  it("自部署 Linux Web（isDesktop=false，hostPlatform=linux）判定为可用", () => {
+    expect(resolveComputerUseHostAvailability({ hostPlatform: "linux" })).toEqual({
+      kind: "local-linux",
+      supported: true,
+    });
+  });
+
+  it("普通 Web（无 hostPlatform）仍为 web / unsupported", () => {
+    expect(resolveComputerUseHostAvailability({})).toEqual({ kind: "web", supported: false });
+  });
+
+  it("桌面平台标志优先于 hostPlatform，远程仍优先于本地", () => {
+    expect(
+      resolveComputerUseHostAvailability({ isDesktop: true, isMacDesktop: true }),
+    ).toEqual({ kind: "local-macos", supported: true });
+    expect(
+      resolveComputerUseHostAvailability({
+        hostPlatform: "linux",
         remoteTarget: { kind: "ssh" } as never,
       }),
     ).toEqual({ kind: "remote-ssh", supported: false });

@@ -28,6 +28,27 @@ export interface ComputerUseAvailabilityInput {
   workspaceIdentity?: string | null;
 }
 
+/**
+ * 从 UI 已持有的平台事实推导 CUA 可用性。
+ *
+ * 修复原因：SettingsPage 搜索与 PluginsSection 曾只传 isDesktop/isMacDesktop/isWindowsDesktop，
+ * 漏传 isLinuxDesktop，导致自部署 Linux Web（isDesktop=false、hostPlatform="linux"）
+ * 被误判为 web/unsupported。集中在这里由 hostPlatform 推导，避免两处调用再次分叉。
+ */
+export function resolveComputerUseHostAvailability({
+  hostPlatform,
+  ...input
+}: ComputerUseAvailabilityInput & { hostPlatform?: string } = {}): ComputerUseAvailability {
+  return resolveComputerUseAvailability({
+    ...input,
+    isLinuxDesktop: Boolean(
+      input.isLinuxDesktop ||
+        hostPlatform === "linux" ||
+        (input.isDesktop && !input.isMacDesktop && !input.isWindowsDesktop),
+    ),
+  });
+}
+
 export function resolveComputerUseAvailability({
   isDesktop = false,
   isMacDesktop = false,

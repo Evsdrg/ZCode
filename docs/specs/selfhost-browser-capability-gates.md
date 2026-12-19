@@ -297,3 +297,65 @@ identity scope 标签反查实际未生效。现改为注册同一实例。
 - `packages/web/src/platform/contract.test.ts`：仅显式注入 `setReplyLanguage` 时提供平台方法，
   默认与手机远控缺席。
 - 隔离实例浏览器实测输入框保存、`setting.json` 落盘与刷新后回显。
+
+## 2026-12-20 自部署 Web 残余桌面门控修复
+
+本轮处理自部署 Web（普通 Web，既不是手机远控也不是 Electron 桌面）上仍被 `isDesktop` 或
+`isWebRemoteControlShell` 误挡的入口。范围为 `docs/specs/selfhost-browser-capability-gates.md`
+已确认的候选，不改变手机远控、桌面端和未解锁产品边界（`shares`、`workspaceFileSearch`、
+`migration`、`remoteDevices`、`dataSync`、插件沙箱 / GenUI / 内嵌浏览器 side pane）。
+
+### 修复项
+
+1. **PPTX 自动预览**：`WorkspaceShellLayout` 传 `onAutoOpenAssistantPptx` 的条件从
+   `isDesktop && !isWebRemoteControlShell` 改为 `!isWebRemoteControlShell`。`App.tsx` 的
+   `handleAutoOpenAssistantPptx` 本来就是平台无关实现；自部署 Web 与桌面共用，手机远控保持关闭。
+2. **在文件管理器中显示**：`useFileContextActions` 在调用方未显式传
+   `canOpenLocalFileManager` 时回退到 `platform.canOpenLocalFiles === true`；`GitPane` 不再用
+   `isDesktop`。`AnimatedSidePanePanel` 通过 `platform.canOpenLocalFiles` 传能力位，不再传
+   `Boolean(isDesktop)`。唯一事实来源仍是 `IPlatformService.canOpenLocalFiles`。
+3. **HTML 打开落点**：`shouldOpenAssistantHtmlInBrowser` 增加 `supportsEmbeddedBrowser` 判据；
+   该值为 `false`（自部署 Web 与手机远控）时文件 HTML 走代码预览 / 文件卡，而不是调用
+   `handleOpenBrowserUrl("file://…")`。`WorkspaceShellLayout` 的 markdown 文件链接、
+   `AssistantPreviewCards`、文件树右键“在浏览器中打开”与 `WorkflowArtifactHtmlCard` 都使用
+   同一能力位；`workflowArtifactOpen` 已有同源判据不变。
+4. **目录打开后登记项目**：`useRootWorkspaceActions.handleSelectProject` 不再只在 `isDesktop`
+   时调用 `services.projectService.saveProject`，自部署 Web 的目录浏览器选择目录后同样登记项目，
+   使项目进入侧栏与 `projectId` 归属。
+5. **SSH 重连保留会话**：`Root.handleRemoteWorkspaceActivated` 的草稿覆盖条件由
+   `!isDesktop` 改为手机远控判定 `!isWebRemoteControlRoot`；桌面与自部署 Web 在
+   `restoreSelection && selectedTask` 成立时保留已选会话，手机远控仍按 replayable 入口初始化草稿。
+6. **草稿页头**：`WorkspaceShellLayout` 的 `shouldRenderWorkspaceHeader` 从
+   `activeTaskId !== null || isDesktop` 改为 `activeTaskId !== null || !isWebRemoteControlShell`，
+   自部署 Web 新建任务草稿也渲染 `WorkspaceHeader`，手机远控仍不渲染桌面 chrome。
+7. **侧栏 pane 会话启动恢复与远端校验**：`restoreOnStartup` 与 `lookupSession` 从 `isDesktop`
+   改为 `!isWebRemoteControlShell`；自部署 Web 冷启动可恢复 pane 会话并校验 SSH 远端会话，
+   手机远控保持关闭。
+8. **电脑控制可用性搜索**：新增 `resolveComputerUseHostAvailability`，从 `hostPlatform === "linux"`
+   推导 `isLinuxDesktop`；`SettingsPage` 的搜索与 `PluginsSection` 均使用它，避免搜索 MCP /
+   插件时把自部署 Linux Web 错标为不支持 CUA。
+
+### 状态所有者与不变量
+
+- 内嵌浏览器能力事实：`supportsEmbeddedBrowser` prop（`Root` 由 `isDesktop` 或显式 prop 推导，
+  自部署 Web 显式 `false`）；`HTML 打开落点` 只消费该布尔值，不另建平台探测。
+- 本机文件管理器能力事实：`IPlatformService.canOpenLocalFiles`；`useFileContextActions` 不按
+  `platform.openInFileManager` 方法存在性判断。
+- 手机远控边界：`isWebRemoteControlShell` / `isWebRemoteControlRoot` 为 true 时，上述第 1、5、6、7 项
+  保持关闭；第 2、3、4 项由 Web 平台能力位自然为 false（无 host-native / 无内嵌浏览器）或仅本地 Web 入口。
+- 桌面端行为不变：所有判定在桌面端仍为原结果。
+
+### 验收场景
+
+1. 自部署 Web 目录选择一个新工作区后，侧栏出现对应项目且任务草稿带 `projectId`。
+2. 自部署 Web 新建任务进入草稿时显示 `WorkspaceHeader`，不因 `activeTaskId === null` 缺失。
+3. 自部署 Web 在 SSH 远程工作区重连且已有选中任务时，不跳回草稿；手机远控仍回草稿。
+4. 自部署 Web 刷新后侧栏 pane 会话按 `restorePaneSession` 恢复；SSH 远端会话缺失时按既有
+   `onSessionMissing` 回到草稿。
+5. 自部署 Web 点击消息中的 HTML 文件链接、HTML 预览卡或文件树右键时进入代码预览/文件卡，
+   不发出 `window.open("file://…")`；桌面端仍按原逻辑打开内嵌浏览器。
+6. 自部署 Web 消息生成 PPTX 后自动打开预览；手机远控不自动打开。
+7. 自部署 Web 的 Git 审阅文件与文件树右键“在文件管理器中显示”调用 host-native 打开目录，
+   使用 `platform.canOpenLocalFiles`；桌面端同样可用。
+8. 自部署 Web Linux 设置搜索与插件/MCP 搜索命中电脑控制时不出现“不支持”提示；`resolveComputerUseHostAvailability`
+   对 `hostPlatform: "linux"` 返回 `local-linux/supported`。

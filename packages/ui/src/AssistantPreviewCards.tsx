@@ -79,6 +79,7 @@ interface AssistantPreviewCardsProps {
   autoOpenPptxKey?: string;
   onAutoOpenPptx?: (request: AssistantPreviewCardsAutoOpenRequest) => void;
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
 }
 
 export function shouldRenderAssistantPreviewCardAsFile(
@@ -87,6 +88,7 @@ export function shouldRenderAssistantPreviewCardAsFile(
     workspaceIdentity?: string;
     workspaceRemoteSessionId?: string;
     compactForRemoteControl?: boolean;
+    supportsEmbeddedBrowser?: boolean;
   },
 ): boolean {
   const filePath = getAssistantPreviewCardFilePath(card);
@@ -193,6 +195,7 @@ export function AssistantPreviewCards({
   autoOpenPptxKey,
   onAutoOpenPptx,
   compactForRemoteControl,
+  supportsEmbeddedBrowser,
 }: AssistantPreviewCardsProps) {
   const { intl } = useZCodeIntl();
   const { visibleCards, settled } = useAssistantPreviewCardValidation(cards, {
@@ -243,6 +246,7 @@ export function AssistantPreviewCards({
           onOpenFileLink={onOpenFileLink}
           onOpenCodeViewer={onOpenCodeViewer}
           compactForRemoteControl={compactForRemoteControl}
+          supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         />
       ))}
     </div>
@@ -260,6 +264,7 @@ function AssistantPreviewCardRow({
   onOpenFileLink,
   onOpenCodeViewer,
   compactForRemoteControl,
+  supportsEmbeddedBrowser,
 }: {
   card: AssistantPreviewCard;
   animationDelayMs: number;
@@ -271,6 +276,7 @@ function AssistantPreviewCardRow({
   onOpenFileLink?: (target: MessageFileLinkTarget) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
 }) {
   const { intl } = useZCodeIntl();
   const filePath = getAssistantPreviewCardFilePath(card);
@@ -278,6 +284,7 @@ function AssistantPreviewCardRow({
     workspaceIdentity,
     workspaceRemoteSessionId,
     compactForRemoteControl,
+    supportsEmbeddedBrowser,
   });
   const descriptor = filePath ? resolveFileDisplayDescriptor(filePath) : null;
   const fileSource =

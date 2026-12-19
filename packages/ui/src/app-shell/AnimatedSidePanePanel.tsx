@@ -482,6 +482,7 @@ export function AnimatedSidePanePanel({
   const pluginUiWorkspaceKey =
     pluginUiTarget.workspaceIdentity?.trim() || pluginUiTarget.workspacePath;
   const { intl, locale } = useZCodeIntl();
+  const platform = usePlatform();
   const isOfficeMode = useIsOfficeMode();
   const developerToolsEnabled = useDeveloperToolsVisibility();
   const isMobileTextInputViewport = useIsMobileTextInputViewport();
@@ -1235,6 +1236,7 @@ export function AnimatedSidePanePanel({
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
                             compactForRemoteControl={mobileOverlay}
+                            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             onOpenFileLink={onOpenFileLink}
@@ -1250,6 +1252,7 @@ export function AnimatedSidePanePanel({
                           <SelectionSideChatPane
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
+                            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             onOpenFileLink={onOpenFileLink}
@@ -1307,6 +1310,7 @@ export function AnimatedSidePanePanel({
                           <WorkflowActorSessionSidePane
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
+                            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             onOpenFileLink={onOpenFileLink}
@@ -1322,6 +1326,7 @@ export function AnimatedSidePanePanel({
                           // 不新造第二条定位路径。
                           <WorkflowArtifactSidePane
                             tab={tab}
+                            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             {...(onRevealGitFileInTree === undefined
                               ? {}
@@ -1363,7 +1368,8 @@ export function AnimatedSidePanePanel({
                                   }
                             }
                             mobileOverlay={mobileOverlay}
-                            canOpenLocalFileManager={Boolean(isDesktop)}
+                            canOpenLocalFileManager={platform.canOpenLocalFiles === true}
+                            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onNavigate={(source) => onNavigateFileManager(tab.id, source)}
                             // 文件链接定位只执行一次：已执行的请求记在 code-viewer tab 上，预览据此不再滚动。
                             {...(tab.type === "code-viewer"
@@ -1404,7 +1410,6 @@ export function AnimatedSidePanePanel({
                               workspaceIdentity,
                               remoteSessionId: workspaceRemoteSessionId,
                             }}
-                            isDesktop={isDesktop}
                             fileChangeFindActiveIndex={fileChangeFindActiveIndex}
                             fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}
                             fileChangeFindQuery={fileChangeFindQuery}
@@ -1440,7 +1445,6 @@ export function AnimatedSidePanePanel({
                                 : workspaceRemoteSessionId
                             }
                             gitState={gitState}
-                            isDesktop={isDesktop}
                             selectedSourceId={activeGitSourceId}
                             fileChangeFindActiveIndex={fileChangeFindActiveIndex}
                             fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}

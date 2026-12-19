@@ -97,6 +97,7 @@ export function WorkspaceFileTreeList({
       gitStatusLabelByStatus={gitStatusLabelByStatus}
       contextMenuLabels={contextMenuLabels}
       canOpenLocalFileManager={editorState.canOpenLocalFileManager}
+      supportsEmbeddedBrowser={editorState.supportsEmbeddedBrowser}
       installedEditors={editorState.installedEditors}
       isRemoteWorkspaceFileTree={editorState.isRemoteWorkspaceFileTree}
       remoteTarget={editorState.remoteTarget}

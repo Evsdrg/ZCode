@@ -77,6 +77,8 @@ interface WorkflowArtifactBodyProps {
   resolvedTheme: "light" | "dark";
   /** html 的「在浏览器中打开」；缺席即只显示提示。 */
   onOpenBrowserUrl?: (url: string) => void;
+  /** 宿主是否提供内嵌浏览器 side pane；自部署 Web / 手机远控为 false，html 卡不给外开按钮。 */
+  supportsEmbeddedBrowser?: boolean;
   /** 本地文件系统上的绝对路径（desktop-local ∧ `sourcePath` 在场时才有）。 */
   localSourcePath?: string;
   /** 「在工作区显示」：已绑定好路径的文件树 reveal；缺席即无渲染器的卡片上不出这个按钮。 */
@@ -153,6 +155,7 @@ function WorkflowArtifactContent({
   theme,
   resolvedTheme,
   onOpenBrowserUrl,
+  supportsEmbeddedBrowser = true,
   onReveal,
   localSourcePath,
   isLatestVersion,
@@ -282,7 +285,9 @@ function WorkflowArtifactContent({
         bytes={bytes.length}
         isLatestVersion={isLatestVersion}
         {...(localSourcePath === undefined ? {} : { localSourcePath })}
-        {...(onOpenBrowserUrl === undefined ? {} : { onOpenBrowserUrl })}
+        {...(onOpenBrowserUrl === undefined || !supportsEmbeddedBrowser
+          ? {}
+          : { onOpenBrowserUrl })}
         {...(onReveal === undefined ? {} : { onReveal })}
       />
     );

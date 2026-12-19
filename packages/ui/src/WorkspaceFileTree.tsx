@@ -26,6 +26,7 @@ type FileManagerPaneProps = Omit<ComponentProps<typeof PreviewPane>, "source"> &
   target: FileManagerTarget;
   mobileOverlay: boolean;
   canOpenLocalFileManager: boolean;
+  supportsEmbeddedBrowser?: boolean;
   onNavigate: (source: CodeViewerSource) => void;
 };
 
@@ -34,6 +35,7 @@ export function FileManagerPane({
   target,
   mobileOverlay,
   canOpenLocalFileManager,
+  supportsEmbeddedBrowser = true,
   onNavigate,
   ...previewProps
 }: FileManagerPaneProps) {
@@ -167,6 +169,7 @@ export function FileManagerPane({
             <WorkspaceFileTree
               {...target}
               canOpenLocalFileManager={canOpenLocalFileManager}
+              supportsEmbeddedBrowser={supportsEmbeddedBrowser}
               activePreviewPath={source?.path}
               onOpenPreview={navigate}
               onOpenBrowserUrl={previewProps.onOpenBrowserUrl}

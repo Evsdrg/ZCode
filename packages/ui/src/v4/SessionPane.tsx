@@ -424,6 +424,8 @@ export interface SessionPaneProps {
   /** Prompt 模板埋点当前仅覆盖 Desktop；Web / 手机远控保留 UI 行为但不触发该事件。 */
   isDesktop?: boolean;
   compactForRemoteControl?: boolean;
+  /** 宿主是否提供内嵌浏览器 side pane；自部署 Web / 手机远控为 false。 */
+  supportsEmbeddedBrowser?: boolean;
   provider?: ZCodeProvider;
   onSessionCreated?: (sessionId: string, origin?: "draft-promotion") => void;
   /** deleteSession：删除当前会话后回到 draft（shell 起新草稿）。 */
@@ -680,6 +682,7 @@ export function SessionPane({
   remoteSessionId,
   isDesktop = false,
   compactForRemoteControl = false,
+  supportsEmbeddedBrowser = true,
   provider,
   onSessionCreated,
   onSelectionSideChatUnavailable,
@@ -3392,6 +3395,7 @@ export function SessionPane({
       sessionId,
       rootSessionId: rootSessionId ?? sessionId,
       compactForRemoteControl,
+      supportsEmbeddedBrowser,
       chatLoadingBlockedByActiveWork,
       chatLoadingBlockedByInteraction,
       messageStreamShowReasoning,
@@ -3470,6 +3474,7 @@ export function SessionPane({
       sessionId,
       rootSessionId,
       compactForRemoteControl,
+      supportsEmbeddedBrowser,
       chatLoadingBlockedByActiveWork,
       chatLoadingBlockedByInteraction,
       messageStreamShowReasoning,

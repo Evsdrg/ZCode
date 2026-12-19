@@ -57,6 +57,8 @@ export interface ConversationRowRenderContext {
   inSubagentDrilldown?: boolean;
   /** 手机 /remote 紧凑模式：隐藏外部 App 打开下拉，只保留应用内预览。 */
   compactForRemoteControl?: boolean;
+  /** 宿主是否提供内嵌浏览器 side pane（Electron 桌面 true，自部署 Web / 手机远控 false）。 */
+  supportsEmbeddedBrowser?: boolean;
   /** 当前 session 正在 compact 或 goal verify；专用状态 UI 独占进度反馈。 */
   chatLoadingBlockedByActiveWork?: boolean;
   /** 当前 session 正在等待权限确认或 AskUserQuestion 回答，隐藏底部 ChatLoading。 */

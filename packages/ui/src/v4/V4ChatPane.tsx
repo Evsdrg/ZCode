@@ -42,6 +42,7 @@ export interface V4ChatPaneProps {
   readOnlyReason?: string;
   allowEscapeStopOutsidePane?: boolean;
   compactForRemoteControl?: boolean;
+  supportsEmbeddedBrowser?: boolean;
   /** CLI session id；null = draft 首发。 */
   sessionId: string | null;
   /** 当前 workspace 主 pane 的打开入口，未提供时按 sidebar 统计。 */
@@ -94,6 +95,7 @@ export function V4ChatPane({
   readOnlyReason,
   allowEscapeStopOutsidePane = false,
   compactForRemoteControl = false,
+  supportsEmbeddedBrowser,
   sessionId,
   openTrigger = "sidebar",
   provider,
@@ -161,6 +163,7 @@ export function V4ChatPane({
         workspaceIdentity={workspaceIdentity}
         isDesktop={isDesktop}
         compactForRemoteControl={compactForRemoteControl}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
         provider={provider}
         onSessionCreated={onSessionCreated}
         onSessionDeleted={onSessionDeleted}

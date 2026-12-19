@@ -72,7 +72,7 @@ import {
 import {
   isComputerUseRemoteOrLinux,
   matchesComputerUseSearch,
-  resolveComputerUseAvailability,
+  resolveComputerUseHostAvailability,
 } from "@/settings/computerUseAvailability.js";
 import { PluginScopeMenu, getPluginWorkspaceKey } from "@/settings/PluginScopeMenu.js";
 import {
@@ -108,6 +108,7 @@ interface PluginsSectionProps {
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
+  hostPlatform?: string;
   isWebRemoteControl?: boolean;
   initialTab?: PluginTabTarget;
   initialScopeKey?: string;
@@ -132,6 +133,7 @@ function PluginList({
   isDesktop,
   isMacDesktop,
   isWindowsDesktop,
+  hostPlatform,
   isWebRemoteControl,
   onAdd,
   onCreateTask,
@@ -151,6 +153,7 @@ function PluginList({
   isDesktop: boolean;
   isMacDesktop: boolean;
   isWindowsDesktop: boolean;
+  hostPlatform?: string;
   isWebRemoteControl: boolean;
   onAdd?: () => void;
   onCreateTask?: (request?: CreateTaskRequest) => void;
@@ -283,10 +286,11 @@ function PluginList({
   const visibleBuiltInPlugins = visiblePluginGroups.builtIn;
   const visibleInstalledPlugins = visiblePluginGroups.installed;
   const installedPluginCount = scopedPluginGroups.installed.length;
-  const computerUseAvailability = resolveComputerUseAvailability({
+  const computerUseAvailability = resolveComputerUseHostAvailability({
     isDesktop,
     isMacDesktop,
     isWindowsDesktop,
+    hostPlatform,
     remoteSessionId: target?.remoteSessionId,
     remoteTarget: target?.remoteTarget,
     workspaceIdentity: target?.workspaceIdentity,
@@ -1003,6 +1007,7 @@ export function PluginsSection({
   isDesktop = false,
   isMacDesktop = false,
   isWindowsDesktop = false,
+  hostPlatform,
   isWebRemoteControl = false,
   initialTab = "plugins",
   initialScopeKey,
@@ -1336,6 +1341,7 @@ export function PluginsSection({
                   isDesktop={isDesktop}
                   isMacDesktop={isMacDesktop}
                   isWindowsDesktop={isWindowsDesktop}
+                  hostPlatform={hostPlatform}
                   isWebRemoteControl={isWebRemoteControl}
                   searchQuery={searchQueries.plugins}
                   onAdd={marketplaceAvailable ? openPluginStoreForSelectedScope : undefined}
