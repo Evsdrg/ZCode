@@ -3,6 +3,7 @@ import type { ZCodeTaskMeta } from "@zcode/shared";
 import {
   buildRelayBootstrapResult,
   buildRelayWorkspaceListResult,
+  buildRelayWorkspaceListSignature,
   projectRelayTaskView,
   resolveRelayWorkspaceKey,
 } from "./relayControlProtocol.js";
@@ -84,5 +85,56 @@ describe("relayControlProtocol", () => {
       activeWorkspaceKey: "/workspace/project",
       activeTaskId: "t-9",
     });
+  });
+
+  it("workspace-list 优先采用手机保存的 viewState，并回带 mobileTaskViewEpoch", () => {
+    const mobileViewState = {
+      activeWorkspaceKey: "/workspace/project/cpap",
+      activeTaskId: "t-mobile",
+      updatedAt: 100,
+    };
+    const list = buildRelayWorkspaceListResult({
+      workspaces: [workspace],
+      primaryWorkspace: workspace,
+      tasks: [],
+      latestTaskId: "t-latest",
+      mobileViewState,
+    });
+    expect(list.activeWorkspaceKey).toBe("/workspace/project/cpap");
+    expect(list.activeTaskId).toBe("t-mobile");
+    const bootstrap = buildRelayBootstrapResult({
+      windowControlSessionId: "d_sid",
+      workspaces: [workspace],
+      primaryWorkspace: workspace,
+      tasks: [],
+      latestTaskId: "t-latest",
+      mobileViewState,
+      mobileTaskViewEpoch: "epoch-1",
+    });
+    expect(bootstrap.mobileViewState).toEqual(mobileViewState);
+    expect(bootstrap.mobileTaskViewEpoch).toBe("epoch-1");
+    // initialViewState 仍表达桌面主工作区，不被手机保存的视图覆盖。
+    expect(bootstrap.initialViewState).toMatchObject({
+      activeWorkspaceKey: "/workspace/project",
+      activeTaskId: "t-latest",
+    });
+  });
+
+  it("workspace-list 推送签名忽略顺序但区分连接错误", () => {
+    const second = { ...workspace, workspacePath: "/workspace/project/cpap", label: "cpap" };
+    const a = buildRelayWorkspaceListSignature({
+      workspaces: [workspace, second],
+      tasks: [],
+    });
+    const b = buildRelayWorkspaceListSignature({
+      workspaces: [second, workspace],
+      tasks: [],
+    });
+    expect(a).toBe(b);
+    const changed = buildRelayWorkspaceListSignature({
+      workspaces: [workspace, { ...second, lastConnectionError: "offline" }],
+      tasks: [],
+    });
+    expect(changed).not.toBe(a);
   });
 });

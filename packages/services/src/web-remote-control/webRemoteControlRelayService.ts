@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   ZCODE_VERSION,
   buildWebRemoteControlExternalQrUrl,
+  measureWebRemoteControlRpcRelayEnvelopeBytes,
   resolveWebRemoteControlRelayWsUrl,
   type PersistedWorkspaceSessionEntry,
   type WebRemoteControlAppPayload,
@@ -26,8 +27,15 @@ import {
 } from "./relayDeviceTransportV2.js";
 import { createWebRemoteControlV2Http } from "./relayDeviceHttpV2.js";
 import { createRelayBridgeChannel, type RelayBridgeChannel } from "./relayBridgeChannel.js";
+import { IProjectService } from "../project/contract.js";
+import {
+  clearRelayMobileTaskView,
+  createRelaySessionState,
+  resetRelayMobileSessionState,
+} from "./relaySessionState.js";
 import {
   projectRelayTaskView,
+  resolveRelayWorkspaceKey,
   type RelayTaskView,
   type RelayWorkspaceView,
 } from "./relayControlProtocol.js";
@@ -102,6 +110,9 @@ export function createWebRemoteControlRelayService(
   let errorCode: string | undefined;
   let errorMessage: string | undefined;
   let currentDeviceSid: string | undefined;
+  let lastTransportState: WebRemoteControlDeviceTransportState = "idle";
+  let settingUpdateDisposer: (() => void) | undefined;
+  const sessionState = createRelaySessionState();
 
   async function ensureReady(): Promise<PersistedRelayState | null> {
     if (!readyPromise) {
@@ -233,6 +244,34 @@ export function createWebRemoteControlRelayService(
     return views;
   }
 
+  async function appendProjectRoots(views: RelayWorkspaceView[]): Promise<RelayWorkspaceView[]> {
+    const services = options.resolveServices();
+    const projectService = services.getOptional(IProjectService);
+    if (!projectService) return views;
+    try {
+      const projects = await projectService.readProjects();
+      const seen = new Set(views.map((view) => resolveRelayWorkspaceKey(view)));
+      const next = [...views];
+      for (const project of projects) {
+        if (project.deleted || project.hostId !== "local") continue;
+        for (const root of project.roots) {
+          const workspacePath = root.rootPath.trim();
+          if (!workspacePath || seen.has(workspacePath)) continue;
+          seen.add(workspacePath);
+          next.push({
+            workspacePath,
+            kind: "local",
+            connectionState: "connected",
+            label: basename(workspacePath) || workspacePath,
+          });
+        }
+      }
+      return next;
+    } catch {
+      return views;
+    }
+  }
+
   function createWorkspaceSourcePort(): RelayWorkspaceSourcePort | undefined {
     const services = options.resolveServices();
     const taskService = services.getOptional(IZCodeTaskService);
@@ -240,12 +279,12 @@ export function createWebRemoteControlRelayService(
     return {
       async listWorkspaces(): Promise<RelayWorkspaceView[]> {
         const settingService = services.getOptional(ISettingService);
-        if (!settingService) return [resolvePrimaryWorkspace()];
+        if (!settingService) return appendProjectRoots([resolvePrimaryWorkspace()]);
         try {
           const settings = await settingService.get();
-          return buildWorkspaceViews(settings.lastWorkspaceSession);
+          return await appendProjectRoots(buildWorkspaceViews(settings.lastWorkspaceSession));
         } catch {
-          return [resolvePrimaryWorkspace()];
+          return appendProjectRoots([resolvePrimaryWorkspace()]);
         }
       },
       async listTasks(workspaces: RelayWorkspaceView[]): Promise<RelayTaskView[]> {
@@ -272,22 +311,75 @@ export function createWebRemoteControlRelayService(
     };
   }
 
+  function ensureSettingUpdateListener(): void {
+    if (settingUpdateDisposer) return;
+    const settingService = options.resolveServices().getOptional(ISettingService) as
+      | (ISettingService & {
+          onDidUpdate?: (listener: (event: { keys: readonly string[] }) => void) => () => void;
+        })
+      | undefined;
+    if (!settingService?.onDidUpdate) return;
+    settingUpdateDisposer = settingService.onDidUpdate((event) => {
+      if (!event.keys.includes("lastWorkspaceSession")) return;
+      void bridge?.pushWorkspaceListUpdated();
+    });
+  }
+
   function mountBridge(): void {
     if (bridge) return;
+    ensureSettingUpdateListener();
     bridge = createRelayBridgeChannel({
       services: options.resolveServices(),
       // 桥的 sendFrame 声明为 unknown（它对消息形状保持通用）；实际发出的都是
       // WebRemoteControlAppPayload 联合内的控制消息与 rpc-frame，故在此边界收窄。
-      sendFrame: (payload) =>
-        transport?.sendPayload(payload as WebRemoteControlAppPayload) ?? false,
+      sendFrame: (payload) => {
+        if (!transport) return false;
+        const result = transport.sendPayloadResult(payload as WebRemoteControlAppPayload);
+        if (result.kind === "oversize") {
+          throw new Error("remote.rpcFrame.envelopeTooLarge");
+        }
+        return result.kind === "sent";
+      },
+      measureFrameBytes: (frame) => {
+        if (transport) {
+          return transport.measurePayloadBytes(frame as WebRemoteControlAppPayload);
+        }
+        return measureWebRemoteControlRpcRelayEnvelopeBytes(frame);
+      },
       workspace: resolvePrimaryWorkspace(),
       source: createRelayWorkspaceSource({
         primaryWorkspace: resolvePrimaryWorkspace(),
         port: createWorkspaceSourcePort(),
+        sessionState,
+        resolveWorkspaceFallback: async (key) => {
+          const services = options.resolveServices();
+          const projectService = services.getOptional(IProjectService);
+          if (!projectService) return null;
+          try {
+            const projects = await projectService.readProjects();
+            for (const project of projects) {
+              if (project.deleted || project.hostId !== "local") continue;
+              for (const root of project.roots) {
+                if (root.rootPath === key) {
+                  return {
+                    workspacePath: root.rootPath,
+                    kind: "local",
+                    connectionState: "connected",
+                    label: basename(root.rootPath) || root.rootPath,
+                  };
+                }
+              }
+            }
+          } catch {
+            return null;
+          }
+          return null;
+        },
         windowControlSessionId: currentDeviceSid ?? deviceName,
         logger,
       }),
       logger,
+      sessionState,
       onDegraded: (reasonCode) => {
         logger.warn(undefined, "[relay] 数据面降级，断开桥", { reasonCode });
         unmountBridge();
@@ -304,6 +396,7 @@ export function createWebRemoteControlRelayService(
   function startTransport(deviceMid: string): void {
     transport?.dispose();
     unmountBridge();
+    lastTransportState = "idle";
     applyRuntimeState("connecting");
     transport = new WebRemoteControlDeviceTransport({
       relayWsUrl,
@@ -342,9 +435,17 @@ export function createWebRemoteControlRelayService(
       },
       onStateChange: (state) => {
         const next = mapTransportState(state);
+        const previousState = lastTransportState;
+        lastTransportState = state;
         // 桥的挂载/卸载是可选功能，异常只降级不冒泡：这里由 socket 事件驱动，
         // 未捕获异常会终止 server 主进程（曾实测：日志包装层缺 dispose 导致整个 WebUI 挂掉）。
         try {
+          if (state !== "paired") clearRelayMobileTaskView(sessionState);
+          if (state === "paired" && previousState !== "paired") {
+            sessionState.mobileTaskViewEpoch = randomUUID();
+            sessionState.mobileTaskViewSeq = -1;
+            sessionState.mobileTaskView = undefined;
+          }
           if (state === "waiting_terminal" || state === "kicked") unmountBridge();
           if (state === "paired") mountBridge();
         } catch (error) {
@@ -365,6 +466,13 @@ export function createWebRemoteControlRelayService(
         if (!bridge) return false;
         bridge.routePayload(payload);
         return true;
+      },
+      onRawTransportFault: (reasonCode) => {
+        bridge?.markDegraded(reasonCode);
+      },
+      onSendReady: () => {
+        bridge?.replayUnacknowledged();
+        void bridge?.pushWorkspaceListUpdated();
       },
       onError: (error) => {
         errorCode = error.message.includes("auth-required") ? "auth_required" : "relay_error";
@@ -429,6 +537,8 @@ export function createWebRemoteControlRelayService(
         transport?.dispose();
         transport = null;
         unmountBridge();
+        resetRelayMobileSessionState(sessionState);
+        lastTransportState = "idle";
         applyRuntimeState("disabled");
         logger.info(undefined, "[relay] 官方中转远控已关闭");
       }
@@ -449,6 +559,7 @@ export function createWebRemoteControlRelayService(
         }
       }
       currentDeviceSid = undefined;
+      resetRelayMobileSessionState(sessionState);
       if (persisted?.enabled) startTransport(deviceMid);
       else applyRuntimeState("disabled");
       return service.getStatus();

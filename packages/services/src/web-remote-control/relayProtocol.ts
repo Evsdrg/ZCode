@@ -1,5 +1,5 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { VSBuffer } from "@zcode/rpc";
+import { WEB_REMOTE_CONTROL_RPC_TRANSPORT_LIMITS } from "@zcode/shared";
 
 /**
  * 官方中转远控（relay）协议纯逻辑：设备凭证、挑战证明、配对二维码与 v4 RPC 桥帧。
@@ -9,7 +9,8 @@ import { VSBuffer } from "@zcode/rpc";
  * 凭证完全由设备本地生成、经二维码带外交给手机端。
  */
 
-export const WEB_REMOTE_CONTROL_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const WEB_REMOTE_CONTROL_MAX_FRAME_BYTES =
+  WEB_REMOTE_CONTROL_RPC_TRANSPORT_LIMITS.maxPhysicalFrameBytes;
 
 // V1 设备凭据（passHash 配对）与二维码构造已随官方 V2 中转协议移除：
 // V2 由账号 JWT 经 HTTP register/token 换取 deviceSid，二维码经
@@ -74,8 +75,9 @@ export interface RelayBridgeIdentity {
   recoveryId: string;
 }
 
-/** 单分片容量（保守 2MB：base64 后约 2.7MB，留足 envelope 余量 < 4MB 帧上限）。 */
-export const RELAY_FRAME_FRAGMENT_BYTES = 2 * 1024 * 1024;
+/** 旧编码器保留的兼容常量：与手机端 v4 acknowledged transport 的 1 MiB 物理帧上限一致。 */
+export const RELAY_FRAME_FRAGMENT_BYTES =
+  WEB_REMOTE_CONTROL_RPC_TRANSPORT_LIMITS.maxPhysicalFrameBytes;
 /** 官方桥协议的消息上限（Y.maxMessageBytes）。 */
 export const RELAY_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 

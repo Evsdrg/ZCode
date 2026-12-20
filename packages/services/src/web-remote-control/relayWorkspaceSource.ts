@@ -8,6 +8,7 @@ import {
   type RelayWorkspaceListResult,
   type RelayWorkspaceView,
 } from "./relayControlProtocol.js";
+import type { RelaySessionState } from "./relaySessionState.js";
 
 /**
  * 手机端工作区/任务数据源：从本地 services 投影 bootstrap 与 workspace-list 结果。
@@ -32,6 +33,9 @@ export interface RelayWorkspaceSourcePort {
 export function createRelayWorkspaceSource(options: {
   primaryWorkspace: RelayWorkspaceView;
   port?: RelayWorkspaceSourcePort;
+  sessionState?: RelaySessionState;
+  /** 列表外的项目/新建 workspace 解析回退（例如 phone workspace-create 后立即开桥）。 */
+  resolveWorkspaceFallback?: (key: string) => Promise<RelayWorkspaceView | null>;
   windowControlSessionId: string;
   logger: ServiceLogger;
 }): RelayWorkspaceSource {
@@ -69,6 +73,9 @@ export function createRelayWorkspaceSource(options: {
         primaryWorkspace: options.primaryWorkspace,
         tasks,
         latestTaskId: tasks[0]?.taskId,
+        ...(options.sessionState?.mobileViewState
+          ? { mobileViewState: options.sessionState.mobileViewState }
+          : {}),
       });
     },
     async buildBootstrapResult() {
@@ -80,11 +87,28 @@ export function createRelayWorkspaceSource(options: {
         primaryWorkspace: options.primaryWorkspace,
         tasks,
         latestTaskId: tasks[0]?.taskId,
+        ...(options.sessionState?.mobileViewState
+          ? { mobileViewState: options.sessionState.mobileViewState }
+          : {}),
+        ...(options.sessionState?.mobileTaskViewEpoch
+          ? { mobileTaskViewEpoch: options.sessionState.mobileTaskViewEpoch }
+          : {}),
       });
     },
     async resolveWorkspaceByKey(key) {
       const views = await resolveWorkspaceViews();
-      return views.find((view) => resolveRelayWorkspaceKey(view) === key) ?? null;
+      const found = views.find((view) => resolveRelayWorkspaceKey(view) === key);
+      if (found) return found;
+      if (!options.resolveWorkspaceFallback) return null;
+      try {
+        return await options.resolveWorkspaceFallback(key);
+      } catch (error) {
+        options.logger.warn(undefined, "[relay] 解析工作区回退失败", {
+          key,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
     },
   };
 }

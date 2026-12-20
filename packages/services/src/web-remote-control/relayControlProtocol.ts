@@ -1,4 +1,7 @@
-import type { ZCodeTaskMeta } from "@zcode/shared";
+import type {
+  WebRemoteControlMobileViewState,
+  ZCodeTaskMeta,
+} from "@zcode/shared";
 
 /**
  * relay 控制协议的结果构造（bootstrap / workspace-list）。
@@ -51,7 +54,8 @@ export interface RelayWorkspaceListResult {
 export interface RelayBootstrapResult extends RelayWorkspaceListResult {
   windowControlSessionId: string;
   initialViewState?: RelayViewState;
-  mobileViewState?: unknown;
+  mobileViewState?: WebRemoteControlMobileViewState;
+  mobileTaskViewEpoch?: string;
 }
 
 export function resolveRelayWorkspaceKey(workspace: {
@@ -93,13 +97,18 @@ export function buildRelayWorkspaceListResult(options: {
   tasks: RelayTaskView[];
   /** 最近活跃任务；无任务时缺省选中主工作区。 */
   latestTaskId?: string;
+  /** 手机最近上报的视图状态；优先于主工作区/最新任务缺省。 */
+  mobileViewState?: WebRemoteControlMobileViewState;
 }): RelayWorkspaceListResult {
-  const activeWorkspaceKey = resolveRelayWorkspaceKey(options.primaryWorkspace);
+  const activeWorkspaceKey =
+    options.mobileViewState?.activeWorkspaceKey ??
+    resolveRelayWorkspaceKey(options.primaryWorkspace);
+  const activeTaskId = options.mobileViewState?.activeTaskId ?? options.latestTaskId;
   return {
     workspaces: options.workspaces,
     tasks: options.tasks,
     activeWorkspaceKey,
-    ...(options.latestTaskId ? { activeTaskId: options.latestTaskId } : {}),
+    ...(activeTaskId ? { activeTaskId } : {}),
   };
 }
 
@@ -109,6 +118,8 @@ export function buildRelayBootstrapResult(options: {
   primaryWorkspace: RelayWorkspaceView;
   tasks: RelayTaskView[];
   latestTaskId?: string;
+  mobileViewState?: WebRemoteControlMobileViewState;
+  mobileTaskViewEpoch?: string;
 }): RelayBootstrapResult {
   const list = buildRelayWorkspaceListResult(options);
   return {
@@ -117,11 +128,31 @@ export function buildRelayBootstrapResult(options: {
     ...(options.latestTaskId
       ? {
           initialViewState: {
-            activeWorkspaceKey: list.activeWorkspaceKey!,
+            activeWorkspaceKey: resolveRelayWorkspaceKey(options.primaryWorkspace),
             activeTaskId: options.latestTaskId,
             updatedAt: Date.now(),
           },
         }
       : {}),
+    ...(options.mobileViewState ? { mobileViewState: options.mobileViewState } : {}),
+    ...(options.mobileTaskViewEpoch
+      ? { mobileTaskViewEpoch: options.mobileTaskViewEpoch }
+      : {}),
   };
+}
+
+/** 与桌面 `buildWorkspaceListPushSignature` 同口径：只对影响列表展示的字段去重。 */
+export function buildRelayWorkspaceListSignature(result: RelayWorkspaceListResult): string {
+  const entries = result.workspaces
+    .map((workspace) =>
+      JSON.stringify([
+        resolveRelayWorkspaceKey(workspace),
+        workspace.kind,
+        workspace.connectionState ?? "connected",
+        workspace.remoteSessionId ?? "",
+        workspace.lastConnectionError ?? "",
+      ]),
+    )
+    .sort();
+  return JSON.stringify(entries);
 }

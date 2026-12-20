@@ -1,6 +1,6 @@
 # 自部署 WebUI 的官方中转远程控制（relay remote control）
 
-状态：实施中（控制面产品级；数据面实验性，真机 E2E 为验收门槛）
+状态：实施中（控制面与数据面均按官方 v4 协议对齐；真机 E2E 为验收门槛）
 适用范围：`zcode --web` / `entry-http` 自部署形态；desktop host 不注册本服务。
 
 ## 背景
@@ -67,19 +67,33 @@ resetPairing()    → 删除凭据 → enabled 时立即重连走 register 流�
 幂等边界：`setEnabled` 在状态不变时为 no-op；重复 `matched`（同 socket 重放）不重复挂载
 bridge；`stop` 后在途重连定时器必须清除，不得复活连接。
 
-## 数据面（实验性）
+## 数据面
 
-matched 后，relay `data` 帧 payload 为 v4 桥帧。本服务实现最小桥：
+matched 后，relay `data` 帧 payload 为 v4 桥帧。数据面必须使用与官方手机页/桌面 Main
+同构的 **acknowledged transport**（`packages/services/src/web-remote-control/webRemoteControlAcknowledgedRelayProtocol.ts`，
+与 `packages/client/src/webRemoteControlAcknowledgedRelayProtocol.ts` 保持逐语义一致）：
 
 ```
-手机 → relay → {type:"data", payload:{zcode_type:"rpc-frame", seq, dataBase64, ...}}
-  → base64 decode → 分片组装 → RelayRpcProtocol → ChannelServer
-      （纯序列化tag字节，不使用SocketProtocol的13字节帧头；
-        services.exposeOnChannelServer，clientMode="web-remote-replayable"，
-        ProviderProvisioningTarget 按 http.ts 同款覆写拒绝）
-  ← ChannelServer 输出 → 封 rpc-frame（bridgeSessionId/generation/recoveryId/seq/dataBase64）
-  ← rpc-frame-ack 回发（seq 确认）
+手机 → relay → rpc-frame / rpc-frame-ack
+  → WebRemoteControlRpcTransportAssembler（identity、CRC32、分片顺序、30s assembly deadline）
+  → 完整逻辑消息只交付一次 → ChannelServer（web-remote-replayable）
+  ← ChannelServer 输出 → encodeWebRemoteControlRpcTransportMessage（≤1 MiB 物理帧、≤64 片）
+  ← 未 ACK 批次缓存/重放（≤32 MiB、45s 期限、饱和水位）
+  ← 完整消息交付后回累计 `rpc-frame-ack.ackMessageSeq`（逻辑 messageSeq，非物理 seq）
 ```
+
+硬性规则：
+
+- `ackMessageSeq` 是完整逻辑消息交付后的累计 `messageSeq`；首条消息未完整交付不得 ACK，
+  重复片只能回最新已完成 `ackMessageSeq`。用物理 `seq` 充当 ACK 会让手机端触发
+  `remote.rpcFrame.futureAck` 并反复重建 bridge。
+- 出站帧上限 1 MiB（含 relay 外壳），不再使用旧 2 MiB 分片；`sendFrame` 返回 false 时
+  不得推进物理/逻辑序号。oversize 由发送方显式抛出并进入 degraded。
+- 入站校验失败、CRC/长度/分片/序号错误、assembly 或 replay 超时均进入 degraded；
+  服务端先向手机发送 `bridge-degraded`（`reason: "rpc-transport-fault"`）再卸载桥，
+  控制面连接保留，由手机端按新 bridge identity 重建。
+- `workspace-bridge-ready` 必须先于任何数据帧发送；桥在 ready 前不得 flush 出站帧，
+  ready 后调用 `rawServer.ready()` 与 `flushPendingFrames()`。
 
 **手机端接收侧有 zod 严格校验（实测确认）**：所有入站 payload 经
 `mg.safeParse`（官方 web 构建内 `ete` 函数），校验失败**静默丢弃**（不报错、不留痕）。
@@ -88,12 +102,35 @@ matched 后，relay `data` 帧 payload 为 v4 桥帧。本服务实现最小桥�
 `desktopAppVersion` 字段（多带即失败）；`workspace-bridge-ready` 的 `bridge` 对象
 必含 identity 三元组 + `kind` 判别。任何字段增减都必须先对照手机端 schema。
 
-已知未覆盖（标注实验性的原因，真机 E2E 后逐项确认或补齐）：
+## 控制面补齐
 
-- 手机页启动序列可能依赖 `workspace-list-updated` / `platform-response` 等业务桥消息
-  （官方桌面侧由窗口 Host 推送）；第一版不推送，手机页如卡在工作区选择即为该项缺失。
-- 发送侧批次水标/饱和降级、ack 重放窗口为简化实现（单帧直发 + seq 跟踪）。
-- 契约版本差：手机页为官方最新 web 构建，server 为本仓库版本，方法集合可能不一致。
+- `platform-request`：`webRemoteControlPlatformMethodSchema` 必须包含
+  `createTempTextAttachment`；自部署服务端通过 `IHostNativeService` 执行
+  `createTempTextAttachment`/`isDockerAvailable`/`listDockerContainers`/`listSSHConfigAliases`，
+  通过 `IMcpSyncService` 执行 `loadMcpFromUserDirectory`/`saveMcpToUserDirectory`，
+  `migrateLegacyCommonMcp` 使用本地 legacy 存储扫描实现；`listWSLDistros` 在非 Windows 返回空数组。
+  失败一律回 `platform-response(success:false)`，不得静默丢弃导致手机端等待超时。
+- `workspace-bridge-open`：携带 `project` 意图时按 `projectService.prepareSession`
+  解析目标目录（支持 `projectId`、`hostId: "local"`、`draftId`、`reuseDraft`），忽略请求中的
+  `workspaceKey`；远程 `hostId` 明确拒绝。携带 `taskHostId` + `taskId`/`fileTreeTaskId`
+  时按任务校验目录，`fileTreeTaskId` 只用于把 worktree 任务的文件树打开到 `cwd`、不选择任务或标记已读；
+  远程任务明确拒绝。未携带这些意图时仍按 `workspaceKey` 解析。
+  并发 open 用序号保证后发请求不被早先异步结果覆盖。
+- 手机状态：`mobile-view-state-update` 更新服务端保存的 `mobileViewState`/`deviceInfo`，
+  `bootstrap-response` 回带 `mobileViewState` 与 `mobileTaskViewEpoch`，`workspace-list-response`
+  的 active 键优先采用手机保存的 viewState。`mobile-task-view-update` 按当前 bridge identity、
+  epoch、seq 与 workspace 校验后保存；`mobile-task-view-request` 忽略。
+- 诊断与日志：`mobile-diagnostic` 记录 info 级结构化字段；`mobile-log` 汇总条数并把
+  `warn`/`error` 级条目写入服务日志；`app-error` 记 warn；`telemetry-report` 记 debug。
+- 动作请求：`task-pin-request`/`task-archive-request` 通过 `IZCodeTaskService` 执行；
+  `workspace-create-request` 复用 `IFileService.createScratchWorkspace` + `IProjectService.saveProject`
+  的桌面同款目录与项目复用语义，成功后推送 `workspace-list-updated`。
+- 其他控制消息：`workspace-reconnect-request` 校验 workspaceKey 是否存在，不存在回失败；
+  `workspace-list-updated` 在 `lastWorkspaceSession` 变化、桥就绪或 workspace-create 成功后
+  按签名去重推送；带 `requestId` 的未知请求回 `app-error(unsupported-action)` 而不是静默超时。
+- `bootstrap-request` 的 `terminalClientSessionId` 用于维护唯一页面 owner；owner 变化时向旧桥发
+  `bridge-degraded(terminal-owner-ended)` 并卸载旧桥；`workspace-bridge-open` 拒绝过期页面；
+  `workspace-bridge-ready.bridge.terminalOwnerId` 回带当前 owner id。
 
 ## 交付语义边界
 
@@ -106,6 +143,10 @@ matched 后，relay `data` 帧 payload 为 v4 桥帧。本服务实现最小桥�
 手机侧链路必须保持 `web-remote-replayable`（恢复/回放语义），不得因桥接改写
 clientMode；`IZCodeAgentService` 的 connectionScope role 为 `terminal-client`，
 与浏览器直连 `/ws` 一致。
+
+手机工作区列表与 bridge 仅覆盖本机 local 工作区；SSH 远程工作区不暴露给手机 `/remote/v4`
+（见 `docs/specs/selfhost-ssh-workspace.md` 范围约定），携带远程 `hostId` 的
+`workspace-bridge-open` / task 请求明确拒绝。
 
 ## 不变量（事故记录）
 
@@ -150,7 +191,14 @@ clientMode；`IZCodeAgentService` 的 connectionScope role 为 `terminal-client`
 
 ## 测试
 
-- `relayProtocol.test.ts`：challenge proof、QR URL 构造、rpc-frame 封装/解包纯逻辑。
+- `relayBridgeChannel.test.ts`：生命周期、多工作区。
+- `relayBridgeChannelBehavior.test.ts`：ready 顺序、future ACK/CRC 降级与 `bridge-degraded`、
+  project/draft/task 解析、platform/action 请求、手机状态与日志。
+- `webRemoteControlAcknowledgedRelayProtocol.test.ts`：累计逻辑 ACK、重放与 1 MiB 分片、
+  future ACK/畸形帧降级、identity 校验。
+- `relayControlProtocol.test.ts`：bootstrap/workspace-list 投影、mobileViewState 优先级、
+  mobileTaskViewEpoch 回带。
+- `relayControlRouter.test.ts`：控制消息分派、未知请求回错、reconnect 校验。
 - `webRemoteControlRelayService.test.ts`：状态机（fake transport）——开启幂等、
   waiting→matched→数据面挂载一次、stop 清理定时器、AUTH_FAILED 重注册一次。
 - UI：状态→文案/可见性映射纯逻辑测试（延续 `botsUi.test.ts` 模式）。
