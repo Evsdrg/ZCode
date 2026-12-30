@@ -1089,3 +1089,112 @@ structuredContent.state_id=s-5  has_image=true
      方法名可用或返回合法错误信封、字符串错误零出现、未认证与版本超限拒绝、token 路径与权限。
   3. 生产平滑替换 helper 二进制（仅重启 helper 进程，socket 路径不变，agent 因 per-call 连接自动重连，不重启生产 server）；
      从 pi 当前会话用隔离临时测试窗口完成读树、截图、点击、`press_key` 与 `type_text`（含中文）的端到端验证。
+
+## 24. 借鉴 Skydive 经验的本地 CUA 增强规格（2026-12-31 规格）
+
+### 24.1 范围与原则
+
+只借鉴官方 Skydive 在客户端执行与交互层的工程经验，不引入非官方 Skydive 服务端客户端、不使用外部账号凭据，
+全部运行在本机现有 Rust helper 与本地桥接脚本中：
+
+1. **增量观察协议（Skydive 省视觉上下文的对应物）**：`capture_app` 对齐官方 `AxSnapshotCache` /
+   `diffAxSnapshots` / `decideSnapshotMode` 三态协议（`full` / `delta` / `no_change`），让官方
+   `node-repl-host` 的 `mapRawCaptureAppResult` 自动把重复或微变树压缩为 `formatAxChangeSummary`。
+2. **动作后状态直达（对应「模型不用单独请求截屏」）**：桥接脚本 `pi-cua.mjs` 对带 `app_ref` 的动作工具默认注入
+   `return_state: "compact"`，由官方 `postActionObserve` 在动作后做一次观察并返回紧凑状态与效果回执。
+3. **毫秒级抓帧与动作后新鲜帧（对应 `client_action_freshness`）**：常驻 PipeWire 帧流缓存替代每次冷启动
+   `gst-launch` 取 15 帧；动作后截图优先等待动作时刻之后产出的新帧。
+4. **用户物理输入优先（对应 Skydive takeover / pause）**：基于 `/dev/input/event*` 只读监听外部物理/远程键鼠
+   （实测 KWin portal `Notify*` 注入不产生 evdev 事件，故零自触发），用户一碰键鼠即递增打断 epoch、松开所有
+   `hold_key` 长按；所有键鼠命令携带到达时间票据 `Permit`，在 portal worker 真正注入前检查 epoch 与用户输入
+   静默宽限期，过期或在用户活动期内的命令一律 fail-closed 返回 `user_takeover` 且 `action_sent=false`。
+5. **本地复合动作序列 `act_batch` 与 Overlay Ink 画屏（对应 `computer.commands` 批与 `computer.ink`）**。
+
+### 24.2 Snapshot 三态契约（`capture_app`）
+
+- 请求参数：`force_full === true`（或 `disable_diffing === true`）强制返回 `full`；否则与上次同 `(pid, window_key)`
+  （`window_key` = `bounds` 或 `title` 拼接）快照比对。
+- 输出字段：`elements` 始终返回完整数组（满足官方 `mapRawCaptureAppResult` 的 `Array.isArray(raw.elements)` 与
+  指纹计算要求）；`snapshot_mode` 取 `full`/`delta`/`no_change`，`state_id` 为本次新状态标识（`s-N` 递增）；
+  非 `full` 时携带 `base_state_id`。
+- diff 算法（与官方 `diffAxSnapshots` 一致）：
+  - 稳定分组键 `sid = "${win.toLowerCase()}\0${role.toLowerCase()}\0${title.toLowerCase()}"`，按首次出现顺序匹配。
+  - `materialFieldDiff` 比较 `value`、`label`（`title ?? description`）、`focused`、`enabled`、`editable`、
+    `bounds`（四元组）、`actions`（连接字符串比较）。
+  - `added`/`updated`/`removed` 数组各最多截断 50 条，但 `added_count`/`updated_count`/`removed_count`
+    记录未截断的真实数量（超过 50 条时客户端 `changeSummaryIsComplete` 会自动拒绝摘要并回退全树，保证不丢信息）。
+  - `focus_changed` = 两次快照的 `focused` 元素的 `title ?? value` 是否变化；`focused_title` 记录当前值。
+- 模式判定（`decideSnapshotMode`）：无缓存、`window.title` 变、`bounds` 变或 `force_full` → `full`；
+  `added_count + removed_count + updated_count == 0 && !focus_changed` → `no_change`（若
+  `include_screenshot == false` 则 `screenshot` 置 `null`，并设 `repeat_observation: true`）；
+  `totalElements > 0 && changed / totalElements > 0.4` → `full`；否则 → `delta`。
+- 缓存容量最多 64 个窗口键（超出清理最早条目），进程级共享（跨 socket 连接生效）。
+
+### 24.3 用户物理输入抢占与 Permit 票据
+
+- evdev 监听线程：
+  - 扫描 `/dev/input/event*`，以 `O_RDONLY | O_NONBLOCK` 打开（绝不 `EVIOCGRAB`），每 30s 重扫一次。
+  - 只监听含 `EV_KEY` 或 `EV_REL` 能力的设备，排除名称含 `Power Button`、`Speaker`、`Audio`、`HDMI`、`Mic` 的设备。
+  - 有效用户事件：`EV_KEY`（code < 0x120，value 任意非负）、`EV_REL`（`REL_X`/`REL_Y`/`REL_WHEEL`/`REL_HWHEEL`）、
+    `EV_ABS`（`ABS_X`/`ABS_Y`）。命中后原子更新 `LAST_INPUT_MONO_MS`、递增 `EPOCH`，并触发 `portal::cancel_hold(None)`。
+  - 环境变量 `ZCODE_CUA_DISABLE_INPUT_TAKEOVER=1` 可关闭监听（默认开启；无读取权限时静默降级为仅手动 epoch 作废）。
+- `Permit { epoch: u64, received_mono_ms: u64 }`：
+  - 每个注入类请求（`click`/`scroll`/`drag`/`press_key`/`press_key_to_app`/`type_text`/`type_text_to_app`/`paste`/
+    `hold_key`/`hold_key_to_app`/`act_batch` 内各子步骤）在 `dispatch` 入口生成 `Permit`。
+  - portal worker 在 `ensure_session` 完成后、真正发送键鼠事件前检查：若当前 `EPOCH != permit.epoch` 或当前单调时间
+    距 `LAST_INPUT_MONO_MS` 小于 `TAKEOVER_GRACE_MS`（默认 350ms，可用 `ZCODE_CUA_TAKEOVER_GRACE_MS` 调整），则返回
+    错误字符串 `user_takeover:<reason>`，由 helper 映射为 `code: "user_takeover"`、`action_sent: false`、`ok: false`。
+  - 只读方法（`capture_app`/`list_*`/`permission_status`/`element_at_point`）不检查 Permit，保证随时可观察画面。
+- `cancel_input_holds` 同时递增 `EPOCH`（提供显式主动打断并作废所有在途旧指令的接口）。
+- `element_perform_action` / `element_set_value` 等 AT-SPI 后台元素级动作不发全局键鼠，不受物理指针抢占阻塞。
+
+### 24.4 常驻抓帧流与新鲜帧
+
+- 首次需要截图时（portal session 建立且持有 `pipewire_fd` 后），启动常驻抓帧线程：
+  - 通过 `dup(pipewire_fd)` 为 `gst-launch-1.0` 子进程复制 PipeWire fd（`dup` 出的 fd 默认无 `FD_CLOEXEC`，exec 后保留），
+    管道为 `pipewiresrc fd=<dup_fd> path=<stream_id> ! videoconvert ! pngenc ! fdsink`（`path` 必须传 ScreenCast node id，否则 pipewiresrc 报 `target not found`；每次流会话跳过前 5 帧以避开 KWin 初始空白帧）。
+  - 读取线程从 stdout 流式按 PNG signature 与 `IEND` chunk 边界切分完整 PNG 帧，原子更新共享缓存
+    `{ png, seq, mono_ms }` 并用 `Condvar` 唤醒等待者；缓冲超过 32 MiB 无完整帧时清空防膨胀。
+  - 子进程退出后清理并 500ms 后自动用仍存活的 `pipewire_fd` 重启 gst 流；`reset_access` 停止流并清理。
+- `capture_png` 行为：
+  - 若刚完成过注入动作（3 秒内），记录动作完成时的帧序号 `seq_at_action`，等待缓存出现 `seq >= seq_at_action + 1`
+    的帧（最长等 600ms），确保动作后拿到的是动作后的画面；超时则返回当前最新帧。
+  - 无近期动作时直接取缓存最新帧（无缓存则等待最多 2.5s 首帧）。
+  - 若常驻流异常在 3 秒内完全无帧，回退旧的单次 `gst-launch` 15 帧抓取保底。
+
+### 24.5 `act_batch` 本地连续动作序列
+
+- wire 方法 `act_batch`，参数 `{ steps: [...] }`（1..=16 步）。每步 `{"op": "click"|"press_key"|"type_text"|"scroll"|"wait", ...}`
+  复用对应单步逻辑与参数（`point`、`text`、`button`、`clicks`、`modifiers`、`direction`、`amount`、`ms`）。
+- 每步执行前重新生成或继承检查当前 Permit/物理输入抢占；遇到 `user_takeover` 或硬错误立即停止后续步骤。
+- 结果返回：`{"completed_steps": k, "total_steps": n, "steps": [每步摘要], "action_sent": <k>0 且执行过非 wait 步骤>}`；
+  若全部成功 `ok: true`，中途失败 `ok: false` 且 `details.action_sent` 如实反映是否已发出过至少一步（防盲目整体重放）。
+
+### 24.6 本地 Overlay Ink 画屏工具（`cua-ink`）
+
+- 源码 `scripts/cua/cua-ink.py`（PyQt5），安装至 `~/.local/bin/cua-ink`；单实例后台守护进程通过 Unix socket
+  `/tmp/cua-ink-<uid>.sock`（权限 `0600`）接收单行 JSON 命令。
+- 命令：`box {x,y,w,h,color,label,ttl_ms}`、`arrow {x1,y1,x2,y2,color,label,ttl_ms}`、
+  `label {x,y,text,color,ttl_ms}`、`clear`、`list`、`ping`。
+- 视觉与安全约束：
+  - 全屏无边框透明窗口（`Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Window | Qt.WindowTransparentForInput`，不用随应用组隐藏的 `Qt.Tool`），
+    `WA_TranslucentBackground`、`WA_TransparentForMouseEvents`、`WA_ShowWithoutActivating` 与 `WindowDoesNotAcceptFocus`，
+    绝不抢键盘焦点、绝不拦截鼠标点击（绘制区域下照常点击到底层应用）。
+  - 守护进程在有 Wayland socket 时强制 `QT_QPA_PLATFORM=wayland`（避免无 Xauthority 时 `xcb` abort），先初始化 QApplication 再 bind socket，启动时探测并清理死 socket；`pi-cua.mjs` 输出统一通过 `process.stdout.write(..., cb)` 写完再退出，避免管道大于 64KB 时 stdout 截断。
+- `ttl_ms` 默认 8000ms（到点自动淡出移除），`0` 表示持久保留直至 `clear`；`clear` 立即清空全部标注。
+  - `pi-cua.mjs` 增加 `ink` 子命令透传 JSON 参数给 `cua-ink`，方便模型画箭头指导学生操作。
+
+### 24.7 验收场景
+
+1. Rust 单测：`snapdiff`（首帧 full、值变 delta 含 `updated`、无变 no_change、结构/标题/比例超限回退 full、截断计数
+   一致性）；`takeover` Permit 判定（同 epoch 且过宽限期允许、epoch 变化拒绝、宽限期内拒绝）；PNG 流切包解析。
+2. 进程级契约测试扩展：对临时 socket 的真实 helper 验证 `act_batch` 参数校验与空/零副作用步骤返回结构、
+   `capture_app` 响应含合法 `state_id` 且二次只读观察 `snapshot_mode` 为 `delta` 或 `no_change`（或合理 `full`）、
+   所有错误信封继续符合 `isValidErrorEnvelope`。
+3. 隔离测试窗口（kwrite）端到端验收（从 pi 调用官方 runtime + 新 helper）：
+   - `return_state: compact` 动作后同一次返回里拿到 delta 或 no_change 文本与效果回执；
+   - 连续第二次 `get_app_state`（不带 `disable_diffing`）树文本从几百行降为几行 `ax_snapshot` 摘要；
+   - 截图延迟显著降低且动作后返回的截图反映动作后状态；
+   - 模拟外部 evdev 输入（或显式 bump epoch）后，在途/过期 Permit 动作被拒绝为 `user_takeover` 且 `action_sent=false`；
+   - `act_batch`（click→type→key）一次调用按序完成并写入文件；
+   - `cua-ink` 画箭头与方框后，抓屏截图里可见标注，且标注下方执行点击仍命中底层测试应用（鼠标穿透验证），`clear` 后消失。

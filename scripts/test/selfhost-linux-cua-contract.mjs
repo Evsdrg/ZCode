@@ -201,6 +201,12 @@ async function main() {
       { id: 17, method: "element_at_point", params: { x: -50000, y: -50000 } },
       { id: 18, method: "capture_app", params: { app_ref: { pid: 999999999 }, include_screenshot: false } },
       { id: 19, method: "nonexistent_method_xyz" },
+      { id: 20, method: "act_batch", params: {} },
+      { id: 21, method: "act_batch", params: { steps: [] } },
+      { id: 22, method: "act_batch", params: { steps: Array.from({ length: 17 }, () => ({ op: "wait", ms: 1 })) } },
+      // 纯 wait 批（不发送任何桌面事件）验证 act_batch 正常返回结构
+      { id: 23, method: "act_batch", params: { steps: [{ op: "wait", ms: 10 }, { op: "wait", ms: 5 }] } },
+      { id: 24, method: "cancel_input_holds", params: {} },
     ];
     const results = await runSession(probes, { timeoutMs: 25000 });
     assert(results.length === probes.length, "all probes must receive replies");
@@ -230,6 +236,17 @@ async function main() {
     assert(byId[12].ok === true && byId[12].result.action_sent === false,
       `hold_key duration=0 should be ok:true action_sent:false, got ${JSON.stringify(byId[12])}`);
 
+    // act_batch 参数校验与纯 wait 零副作用执行契约
+    for (const id of [20, 21, 22]) {
+      assert(byId[id].ok === false && byId[id].error.code === "action_unavailable",
+        `act_batch invalid params id=${id} should fail action_unavailable, got ${JSON.stringify(byId[id])}`);
+      assert(byId[id].error.details?.action_sent === false, `act_batch invalid params must be action_sent:false`);
+    }
+    assert(byId[23].ok === true && byId[23].result.completed_steps === 2
+      && byId[23].result.total_steps === 2 && byId[23].result.action_sent === false,
+      `act_batch pure wait steps should succeed with action_sent:false, got ${JSON.stringify(byId[23])}`);
+    assert(byId[24].ok === true, `cancel_input_holds should succeed, got ${JSON.stringify(byId[24])}`);
+
     // 4c. 只读列表结构契约
     assert(Array.isArray(byId[3].result), `list_applications result must be array`);
     assert(byId[4].result && Array.isArray(byId[4].result.items) && Array.isArray(byId[4].result.windows),
@@ -237,7 +254,7 @@ async function main() {
     assert(byId[2].result && typeof byId[2].result.screen_recording === "string",
       `permission_status missing screen_recording state`);
     // capture_app 找不到 pid 返回规范错误信封（客户端 isValidErrorEnvelope 通过即可）
-    console.log("PASS 4: 全部客户端 wire 方法路由与错误信封契约验证通过（press_key/type_text/*_to_app 均已实现且参数错误零事件发出）");
+    console.log("PASS 4: 全部客户端 wire 方法与 act_batch 契约验证通过（press_key/type_text/*_to_app/act_batch 均已实现且参数错误零事件发出）");
     console.log("ALL CONTRACT CHECKS PASSED");
   } finally {
     cleanup();

@@ -27,6 +27,8 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::PersistMode;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::takeover::{mono_now_ms, Permit};
+
 /// Linux evdev 指针按键码（portal NotifyPointerButton 使用 evdev code）。
 pub const BTN_LEFT: i32 = 0x110;
 pub const BTN_RIGHT: i32 = 0x111;
@@ -42,6 +44,233 @@ pub(crate) struct PortalSession {
     /// ScreenCast 的 PipeWire fd（用于抓帧），保留在会话里以维持流存活。
     pipewire_fd: Option<std::os::fd::OwnedFd>,
     logical_size: Option<(f64, f64)>,
+    frame_stream: Option<Arc<FrameStream>>,
+}
+
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        if let Some(fs) = &self.frame_stream {
+            fs.stop.store(true, Ordering::SeqCst);
+            let guard = fs.child_pid.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = *guard {
+                unsafe { libc::kill(pid as i32, 9); }
+            }
+            fs.cv.notify_all();
+        }
+    }
+}
+
+// ---------------- 常驻 PipeWire 帧流缓存（Skydive 持续画面在客户端侧的落地） ----------------
+
+struct StreamState {
+    latest_png: Vec<u8>,
+    seq: u64,
+    frame_mono_ms: u64,
+    last_action_seq: u64,
+    last_action_mono_ms: u64,
+}
+
+pub(crate) struct FrameStream {
+    state: Mutex<StreamState>,
+    cv: std::sync::Condvar,
+    stop: AtomicBool,
+    child_pid: Mutex<Option<u32>>,
+}
+
+impl FrameStream {
+    fn new(raw_pipewire_fd: i32, node_id: u32) -> Arc<Self> {
+        let fs = Arc::new(Self {
+            state: Mutex::new(StreamState {
+                latest_png: Vec::new(),
+                seq: 0,
+                frame_mono_ms: 0,
+                last_action_seq: 0,
+                last_action_mono_ms: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+            stop: AtomicBool::new(false),
+            child_pid: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&fs);
+        std::thread::Builder::new()
+            .name("cua-frame-stream".into())
+            .spawn(move || {
+                loop {
+                    let Some(fs_ref) = weak.upgrade() else { break };
+                    if fs_ref.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    run_one_stream_session(&fs_ref, raw_pipewire_fd, node_id);
+                    drop(fs_ref);
+                    for _ in 0..5 {
+                        if weak.upgrade().map(|f| f.stop.load(Ordering::SeqCst)).unwrap_or(true) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            })
+            .ok();
+        fs
+    }
+
+    fn note_action_done(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_action_seq = st.seq;
+        st.last_action_mono_ms = mono_now_ms();
+    }
+
+    fn publish_frame(&self, png: Vec<u8>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.seq += 1;
+        st.latest_png = png;
+        st.frame_mono_ms = mono_now_ms();
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn get_fresh_png(&self) -> Result<Vec<u8>, String> {
+        let start = std::time::Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = mono_now_ms();
+            let want_after_action = st.last_action_mono_ms > 0 && now.saturating_sub(st.last_action_mono_ms) < 3000;
+            let min_seq = if want_after_action { st.last_action_seq + 1 } else { 1 };
+            if st.seq >= min_seq && !st.latest_png.is_empty() {
+                return Ok(st.latest_png.clone());
+            }
+            let remaining_ms = if st.seq == 0 && !want_after_action {
+                2500u64.saturating_sub(start.elapsed().as_millis() as u64)
+            } else {
+                st.last_action_mono_ms
+                    .saturating_add(600)
+                    .saturating_sub(now)
+            };
+            if remaining_ms == 0 || start.elapsed() > std::time::Duration::from_millis(2500) {
+                if !st.latest_png.is_empty() {
+                    return Ok(st.latest_png.clone());
+                }
+                return Err("timed out waiting for frame from PipeWire stream".into());
+            }
+            let dur = std::time::Duration::from_millis(remaining_ms.min(600));
+            let (next_st, _) = self
+                .cv
+                .wait_timeout(st, dur)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
+    }
+}
+
+fn run_one_stream_session(fs: &Arc<FrameStream>, raw_pipewire_fd: i32, node_id: u32) {
+    use std::process::{Command, Stdio};
+    let dup_fd = unsafe { libc::dup(raw_pipewire_fd) };
+    if dup_fd < 0 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        return;
+    }
+    unsafe { libc::fcntl(dup_fd, libc::F_SETFD, 0); }
+    let mut child = match Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "pipewiresrc",
+            &format!("fd={dup_fd}"),
+            &format!("path={node_id}"),
+            "!",
+            "videoconvert",
+            "!",
+            "pngenc",
+            "!",
+            "fdsink",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            unsafe { libc::close(dup_fd); }
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            return;
+        }
+    };
+    unsafe { libc::close(dup_fd); }
+    *fs.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+    if fs.stop.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        *fs.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+
+    // KWin ScreenCast 流建立后的前几帧可能是空白/未渲染帧，跳过前 5 帧再发布。
+    let mut skip_frames: u32 = 5;
+    let mut pending: Vec<u8> = Vec::with_capacity(1024 * 1024);
+    let mut chunk = [0u8; 65536];
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        loop {
+            if fs.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            match out.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    if pending.len() > 32 * 1024 * 1024 {
+                        pending.clear();
+                        continue;
+                    }
+                    for frame in extract_png_frames(&mut pending) {
+                        if skip_frames > 0 {
+                            skip_frames -= 1;
+                            continue;
+                        }
+                        fs.publish_frame(frame);
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    *fs.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn extract_png_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    const IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+    let mut out = Vec::new();
+    loop {
+        let sig_pos = buf.windows(8).position(|w| w == SIG);
+        match sig_pos {
+            None => {
+                if buf.len() > 16 {
+                    let keep = buf.len().saturating_sub(7);
+                    buf.drain(..keep);
+                }
+                break;
+            }
+            Some(p) => {
+                if p > 0 {
+                    buf.drain(..p);
+                }
+            }
+        }
+        let iend_pos = buf[8..].windows(12).position(|w| w == IEND);
+        match iend_pos {
+            Some(k) => {
+                let end = 8 + k + 12;
+                let frame: Vec<u8> = buf.drain(..end).collect();
+                if frame.len() >= 32 {
+                    out.push(frame);
+                }
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 enum Cmd {
@@ -52,36 +281,43 @@ enum Cmd {
         button: i32,
         clicks: u32,
         modifiers: Vec<i32>,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     Move {
         x: f64,
         y: f64,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     ScrollDiscrete {
         axis: Axis,
         steps: i32,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     Keyseq {
         events: Vec<(i32, bool)>,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     ClipboardPaste {
         text: String,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     Drag {
         start: (f64, f64),
         end: (f64, f64),
         modifiers: Vec<i32>,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     HoldKey {
         keysym: i32,
         duration_ms: u64,
         session_key: String,
+        permit: Permit,
         resp: oneshot::Sender<Result<(), String>>,
     },
     Status(oneshot::Sender<bool>),
@@ -368,6 +604,7 @@ async fn build_session() -> Result<PortalSession, String> {
         stream_id,
         pipewire_fd,
         logical_size,
+        frame_stream: None,
     })
 }
 
@@ -645,8 +882,25 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             if resp.is_closed() {
                 return;
             }
-            let r = capture_frame(state);
-            let _ = resp.send(r);
+            let mut served_by_stream = false;
+            let mut stream_png: Option<Result<Vec<u8>, String>> = None;
+            if let Some(s) = state.as_mut() {
+                if let (Some(fd), Some(node_id)) = (s.pipewire_fd.as_ref(), s.stream_id) {
+                    if s.frame_stream.is_none() {
+                        s.frame_stream = Some(FrameStream::new(fd.as_raw_fd(), node_id));
+                    }
+                    if let Some(fstream) = s.frame_stream.as_ref() {
+                        stream_png = Some(fstream.get_fresh_png());
+                        served_by_stream = true;
+                    }
+                }
+            }
+            if served_by_stream {
+                let _ = resp.send(stream_png.unwrap_or_else(|| Err("no frame stream".into())));
+            } else {
+                let r = capture_frame(state);
+                let _ = resp.send(r);
+            }
         }
         Cmd::Reset(resp) => {
             // 显式关闭底层 D-Bus portal 会话，释放旧 RemoteDesktop/ScreenCast 与 PipeWire fd。
@@ -662,6 +916,7 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             button,
             clicks,
             modifiers,
+            permit,
             resp,
         } => {
             if let Err(e) = ensure(state).await {
@@ -671,17 +926,28 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             if resp.is_closed() {
                 return;
             }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
+                return;
+            }
             if let Some(s) = state.as_ref() {
                 let r = do_click(s, x, y, button, clicks, &modifiers).await;
+                if r.is_ok() {
+                    if let Some(fs) = s.frame_stream.as_ref() { fs.note_action_done(); }
+                }
                 let _ = resp.send(r);
             }
         }
-        Cmd::Move { x, y, resp } => {
+        Cmd::Move { x, y, permit, resp } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
             if resp.is_closed() {
+                return;
+            }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
                 return;
             }
             if let Some(s) = state.as_ref() {
@@ -696,13 +962,16 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                 let _ = resp.send(r);
             }
         }
-        Cmd::ScrollDiscrete { axis, steps, resp } => {
-            // 修复：原先未调用 ensure，在未先点击/按键过的会话里滚动直接报 needs_grant。
+        Cmd::ScrollDiscrete { axis, steps, permit, resp } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
             if resp.is_closed() {
+                return;
+            }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
                 return;
             }
             if let Some(s) = state.as_ref() {
@@ -711,23 +980,33 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                     .notify_pointer_axis_discrete(&s.session, axis, steps, Default::default())
                     .await
                     .map_err(|e| format!("axis_discrete: {e}"));
+                if r.is_ok() {
+                    if let Some(fs) = s.frame_stream.as_ref() { fs.note_action_done(); }
+                }
                 let _ = resp.send(r);
             }
         }
-        Cmd::Keyseq { events, resp } => {
+        Cmd::Keyseq { events, permit, resp } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
             if resp.is_closed() {
+                return;
+            }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
                 return;
             }
             if let Some(s) = state.as_ref() {
                 let r = run_keyseq(s, &events).await;
+                if r.is_ok() {
+                    if let Some(fs) = s.frame_stream.as_ref() { fs.note_action_done(); }
+                }
                 let _ = resp.send(r);
             }
         }
-        Cmd::ClipboardPaste { text, resp } => {
+        Cmd::ClipboardPaste { text, permit, resp } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
@@ -735,8 +1014,15 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             if resp.is_closed() {
                 return;
             }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
+                return;
+            }
             if let Some(s) = state.as_ref() {
                 let r = clipboard_paste_inner(s, &text).await;
+                if r.is_ok() {
+                    if let Some(fs) = s.frame_stream.as_ref() { fs.note_action_done(); }
+                }
                 let _ = resp.send(r);
             }
         }
@@ -744,6 +1030,7 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             start,
             end,
             modifiers,
+            permit,
             resp,
         } => {
             if let Err(e) = ensure(state).await {
@@ -753,8 +1040,15 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             if resp.is_closed() {
                 return;
             }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
+                return;
+            }
             if let Some(s) = state.as_ref() {
                 let r = run_drag(s, start, end, &modifiers).await;
+                if r.is_ok() {
+                    if let Some(fs) = s.frame_stream.as_ref() { fs.note_action_done(); }
+                }
                 let _ = resp.send(r);
             }
         }
@@ -762,6 +1056,7 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             keysym,
             duration_ms,
             session_key,
+            permit,
             resp,
         } => {
             if let Err(e) = ensure(state).await {
@@ -769,6 +1064,10 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                 return;
             }
             if resp.is_closed() {
+                return;
+            }
+            if let Err(e) = permit.check() {
+                let _ = resp.send(Err(format!("user_takeover: {e}")));
                 return;
             }
             let s = match state.as_ref() {
@@ -888,28 +1187,33 @@ pub async fn click(
     clicks: u32,
     modifiers: Vec<i32>,
 ) -> Result<(), String> {
+    let permit = Permit::new();
     send_cmd(|resp| Cmd::Click {
         x,
         y,
         button,
         clicks,
         modifiers,
+        permit,
         resp,
     })
     .await?
 }
 
 pub async fn move_pointer(x: f64, y: f64) -> Result<(), String> {
-    send_cmd(|resp| Cmd::Move { x, y, resp }).await?
+    let permit = Permit::new();
+    send_cmd(|resp| Cmd::Move { x, y, permit, resp }).await?
 }
 
 pub async fn scroll_discrete(axis_is_horizontal: bool, steps: i32) -> Result<(), String> {
     let axis = if axis_is_horizontal { Axis::Horizontal } else { Axis::Vertical };
-    send_cmd(|resp| Cmd::ScrollDiscrete { axis, steps, resp }).await?
+    let permit = Permit::new();
+    send_cmd(|resp| Cmd::ScrollDiscrete { axis, steps, permit, resp }).await?
 }
 
 pub async fn key_events(events: Vec<(i32, bool)>) -> Result<(), String> {
-    send_cmd(|resp| Cmd::Keyseq { events, resp }).await?
+    let permit = Permit::new();
+    send_cmd(|resp| Cmd::Keyseq { events, permit, resp }).await?
 }
 
 /// 文本输入：纯 ASCII 走快速 keysym 序列；含中文等非 ASCII 自动走剪贴板粘贴（绝不静默丢字）。
@@ -921,8 +1225,10 @@ pub async fn type_text(text: &str) -> Result<(), String> {
         let events = text_to_key_events(text);
         return key_events(events).await;
     }
+    let permit = Permit::new();
     send_cmd(|resp| Cmd::ClipboardPaste {
         text: text.to_string(),
+        permit,
         resp,
     })
     .await?
@@ -933,28 +1239,34 @@ pub async fn paste(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
+    let permit = Permit::new();
     send_cmd(|resp| Cmd::ClipboardPaste {
         text: text.to_string(),
+        permit,
         resp,
     })
     .await?
 }
 
 pub async fn drag(start: (f64, f64), end: (f64, f64), modifiers: Vec<i32>) -> Result<(), String> {
+    let permit = Permit::new();
     send_cmd(|resp| Cmd::Drag {
         start,
         end,
         modifiers,
+        permit,
         resp,
     })
     .await?
 }
 
 pub async fn hold_key(keysym: i32, duration_ms: u64, session_key: &str) -> Result<(), String> {
+    let permit = Permit::new();
     send_cmd(|resp| Cmd::HoldKey {
         keysym,
         duration_ms,
         session_key: session_key.to_string(),
+        permit,
         resp,
     })
     .await?
@@ -1281,6 +1593,29 @@ mod tests {
         let dmode = std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777;
         assert_eq!(dmode, 0o700);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_frame_extractor_splits_stream_and_keeps_partial_tail() {
+        let sig = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let iend = [0u8, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+        let mut f1 = sig.to_vec();
+        f1.extend_from_slice(&[1u8; 40]);
+        f1.extend_from_slice(&iend);
+        let mut f2 = sig.to_vec();
+        f2.extend_from_slice(&[9u8; 40]);
+        f2.extend_from_slice(&iend);
+        let mut buf = b"garbage".to_vec();
+        buf.extend_from_slice(&f1);
+        buf.extend_from_slice(&f2[..20]);
+        let out1 = extract_png_frames(&mut buf);
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0], f1);
+        buf.extend_from_slice(&f2[20..]);
+        let out2 = extract_png_frames(&mut buf);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0], f2);
+        assert!(buf.is_empty());
     }
 
     #[test]

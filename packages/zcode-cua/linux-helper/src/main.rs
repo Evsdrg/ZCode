@@ -16,6 +16,8 @@
 
 mod kwin;
 mod portal;
+mod snapdiff;
+mod takeover;
 
 use atspi::connection::AccessibilityConnection;
 use atspi::proxy::accessible::AccessibleProxy;
@@ -445,6 +447,7 @@ async fn capture_app(
     apps: &[App],
     app_ref: &Value,
     include_screenshot: bool,
+    force_full: bool,
 ) -> Result<Value, String> {
     let conn = ac.connection();
     let i = find_app(apps, app_ref).ok_or_else(|| "app not found".to_string())?;
@@ -541,8 +544,20 @@ async fn capture_app(
         }
     }
 
+    let wb_arr: Vec<f64> = (0..4).map(|i| wbounds[i].as_f64().unwrap_or(0.0)).collect();
+    let meta = snapdiff::apply_snapshot(a.pid, wtitle.as_str().unwrap_or(""), &wb_arr, &ctx.elements, force_full);
+    if meta.mode == "no_change" && !include_screenshot {
+        screenshot = Value::Null;
+        pointer = Value::Null;
+        display = Value::Null;
+    }
+
     Ok(json!({
-        "snapshot_mode": "full",
+        "snapshot_mode": meta.mode,
+        "state_id": meta.state_id,
+        "base_state_id": meta.base_state_id,
+        "changes": meta.changes,
+        "repeat_observation": meta.repeat_observation,
         // 坐标空间：bounds 已按 KWin clientGeometry 校正为【屏幕逻辑坐标】（可直接用于
         // click 的 point）。若 geom_source 为 "none"（无 KWin / 尺寸不匹配 / 非 KDE），
         // bounds 保持 AT-SPI 原值，可能为窗口局部坐标——此时应改用元素级动作
@@ -1122,9 +1137,19 @@ fn normalize_action_name(name: &str) -> String {
 
 /// 统一的失败返回：action_unavailable/not_settable + action_sent=false + reason。
 fn fail(code: &str, message: &str, action_sent: bool) -> Value {
+    let is_takeover = message.contains("user_takeover:");
+    let code = if is_takeover { "user_takeover" } else { code };
+    let action_sent = if is_takeover { false } else { action_sent };
+    let reason = if is_takeover {
+        "local_input_takeover"
+    } else if action_sent {
+        "sent"
+    } else {
+        "not_sent"
+    };
     json!({"ok": false, "error": {
         "message": message, "code": code,
-        "details": {"action_sent": action_sent, "reason": if action_sent { "sent" } else { "not_sent" }}
+        "details": {"action_sent": action_sent, "reason": reason}
     }})
 }
 
@@ -1397,6 +1422,185 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+async fn do_click_step(ac: &AccessibilityConnection, params: &Value) -> Value {
+
+            let (x, y) = match point_of(params) {
+                Some(p) => p,
+                None => return fail("action_unavailable", "click: missing point", false),
+            };
+            let button = button_code(params);
+            let clicks = params.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 20) as u32;
+            let modifiers = parse_modifier_list(params.get("modifiers"));
+            let strategy = params.get("strategy").and_then(|v| v.as_str()).unwrap_or("auto");
+            let expected_pid = params
+                .get("expected_pid")
+                .and_then(|v| v.as_i64())
+                .or_else(|| params.get("app_ref").and_then(|r| r.get("pid")).and_then(|v| v.as_i64()));
+
+            // 无修饰键且策略允许 a11y 时优先走元素级 Press（后台可用、不依赖焦点）。
+            if modifiers.is_empty() && (strategy == "auto" || strategy == "a11y") {
+                let hit = element_at_point(ac, &json!({"x": x, "y": y})).await;
+                let mut matched_native: Option<String> = None;
+                if let Some(res) = hit.get("result").filter(|r| r.is_object()) {
+                    let owner = res.get("owner_pid").and_then(|v| v.as_i64());
+                    let pid_ok = expected_pid.map(|ep| owner == Some(ep)).unwrap_or(true);
+                    if pid_ok {
+                        matched_native = res.get("native").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    }
+                }
+                if let Some(native) = matched_native {
+                    let ax = element_perform_action(ac, &json!({"native": native, "action": "Press"})).await;
+                    if ax.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        return json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "a11y"}});
+                    }
+                    if strategy == "a11y" {
+                        return ax;
+                    }
+                    // strategy=auto：a11y 失败且未发出事件时回落到坐标注入。
+                } else if strategy == "a11y" {
+                    return fail("action_unavailable", "click: no accessible element at point for strategy=a11y", false);
+                }
+            }
+
+            // 原始坐标点击：若给了 expected_pid，先用 KWin 几何核对目标点窗口归属（未点击前 fail-closed）。
+            let geoms = kwin::list_window_geometries().await;
+            if !geoms.is_empty() {
+                if let Some(exp) = expected_pid {
+                    let top_pid = kwin::top_pid_at(x, y, &geoms);
+                    if top_pid != Some(exp) {
+                        return fail(
+                            "action_unavailable",
+                            &format!("click: window at point ({top_pid:?}) does not match expected_pid {exp}"),
+                            false,
+                        );
+                    }
+                }
+            }
+            let _ = kwin::activate_window_at(x, y).await;
+            match portal::click(x, y, button, clicks, modifiers).await {
+                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "event"}}),
+                Err(e) => fail("action_unavailable", &format!("click: {e}"), false),
+            }
+        
+}
+
+async fn do_scroll_step(_ac: &AccessibilityConnection, params: &Value) -> Value {
+
+            // 滚轮语义用离散步进（NotifyPointerAxisDiscrete）：整数步进与真实滚轮一致，
+            // 避免 continuous axis 小数 delta 在不同合成器上被量化丢失。
+            let amount = params.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let dir = params.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
+            let (x, y) = match point_of(params) {
+                Some(p) => p,
+                None => return fail("action_unavailable", "scroll: missing point", false),
+            };
+            // KWin fakeinput 的 axis 走的是 deltaV120=0 分支（pointer.cpp: sendAxis），
+            // 即被当作「finger/continuous scroll」的像素级 delta，而不是滚轮格数。
+            // 实测 steps=3 只等于 3 像素（肉眼不可见），必须按像素量级放大：
+            // amount(0..100) → 每单位 40px（amount=10 ≈ 400px，约一屏的 1/4）。
+            let mag = (amount.clamp(1.0, 100.0) * 40.0).round() as i32;
+            let (horiz, steps) = match dir {
+                "up" => (false, -mag),
+                "down" => (false, mag),
+                "left" => (true, -mag),
+                "right" => (true, mag),
+                _ => (false, mag),
+            };
+            // KWin 的 PointerInterface::sendAxis 直接读 d->focusedSurface，没有就静默丢弃；
+            // 与 notifyPointerMotion/notifyPointerButton 不同，axis 自己不会更新 pointer focus。
+            // 因此滚动前先把指针移到目标点（等价于真实用户把鼠标停在内容上再滚轮）。
+            let _ = portal::move_pointer(x, y).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            match portal::scroll_discrete(horiz, steps).await {
+                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
+                Err(e) => fail("action_unavailable", &format!("scroll: {e}"), false),
+            }
+        
+}
+
+/// act_batch 本地连续动作序列（一次连接顺序执行多个确定步骤，带抢占票据校验）。
+fn validate_batch_steps(params: &Value) -> Result<Vec<Value>, String> {
+    let steps = params.get("steps").and_then(|v| v.as_array()).ok_or_else(|| "missing steps array".to_string())?;
+    if steps.is_empty() || steps.len() > 16 {
+        return Err("steps length must be 1..=16".to_string());
+    }
+    Ok(steps.clone())
+}
+
+async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Value {
+    let steps_vec = match validate_batch_steps(params) {
+        Ok(v) => v,
+        Err(e) => return fail("action_unavailable", &format!("act_batch: {e}"), false),
+    };
+    let steps = &steps_vec;
+    let total = steps.len();
+    let batch_permit = takeover::Permit::new();
+    let mut completed = 0usize;
+    let mut sent_any = false;
+    let mut summaries = Vec::new();
+
+    for (idx, st) in steps.iter().enumerate() {
+        if let Err(e) = batch_permit.check() {
+            let mut res = fail(
+                "user_takeover",
+                &format!("act_batch aborted before step {idx}/{total}: local user input took priority ({e})"),
+                sent_any,
+            );
+            res["result"] = json!({"completed_steps": completed, "total_steps": total, "steps": summaries});
+            return res;
+        }
+        let op = st.get("op").or_else(|| st.get("action")).and_then(|v| v.as_str()).unwrap_or("");
+        let r = match op {
+            "click" => do_click_step(ac, st).await,
+            "scroll" => do_scroll_step(ac, st).await,
+            "press_key" | "key" => {
+                let text = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                match parse_chord(text) {
+                    Ok(ev) => match portal::key_events(ev).await {
+                        Ok(()) => json!({"ok": true, "result": {"action_sent": true}}),
+                        Err(e) => fail("action_unavailable", &format!("act_batch press_key: {e}"), false),
+                    },
+                    Err(e) => fail("action_unavailable", &format!("act_batch press_key: {e}"), false),
+                }
+            }
+            "type_text" | "type" => {
+                let text = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if text.is_empty() {
+                    json!({"ok": true, "result": {"action_sent": false}})
+                } else {
+                    match portal::type_text(text).await {
+                        Ok(()) => json!({"ok": true, "result": {"action_sent": true}}),
+                        Err(e) => fail("action_unavailable", &format!("act_batch type_text: {e}"), false),
+                    }
+                }
+            }
+            "wait" => {
+                let ms = st.get("ms").and_then(|v| v.as_u64()).unwrap_or(50).min(2000);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                json!({"ok": true, "result": {"action_sent": false}})
+            }
+            _ => fail("action_unavailable", &format!("act_batch: unsupported op {op:?}"), false),
+        };
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let step_sent = r.get("result").and_then(|res| res.get("action_sent")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            completed += 1;
+            if op != "wait" && step_sent {
+                sent_any = true;
+            }
+            summaries.push(json!({"index": idx, "op": op, "ok": true, "action_sent": step_sent}));
+        } else {
+            summaries.push(json!({"index": idx, "op": op, "ok": false, "action_sent": step_sent}));
+            let msg = r.get("error").and_then(|e| e.get("message")).and_then(|v| v.as_str()).unwrap_or("step failed");
+            let code = r.get("error").and_then(|e| e.get("code")).and_then(|v| v.as_str()).unwrap_or("action_unavailable");
+            let mut res = fail(code, &format!("act_batch step {idx} ({op}) failed: {msg}"), sent_any);
+            res["result"] = json!({"completed_steps": completed, "total_steps": total, "steps": summaries});
+            return res;
+        }
+    }
+    json!({"ok": true, "result": {"completed_steps": completed, "total_steps": total, "action_sent": sent_any, "steps": summaries}})
+}
+
 async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) -> Value {
     match method {
         "list_applications" => match list_apps(ac).await {
@@ -1441,7 +1645,7 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             match list_apps(ac).await {
-                Ok(apps) => match capture_app(ac, &apps, &app_ref, include_screenshot).await {
+                Ok(apps) => match { let ff = params.get("force_full").and_then(|v| v.as_bool()).unwrap_or(false) || params.get("disable_diffing").and_then(|v| v.as_bool()).unwrap_or(false); capture_app(ac, &apps, &app_ref, include_screenshot, ff).await } {
                     Ok(v) => json!({"ok": true, "result": v}),
                     Err(e) => {
                         // 附带客户端 resolveExpectedPid 重试匹配短语，同时保证错误信封合法。
@@ -1517,97 +1721,9 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
             json!({"ok": true, "result": {"granted": false}})
         }
         // 坐标点击：point(逻辑坐标) → absolute motion + button press/release。
-        "click" => {
-            let (x, y) = match point_of(params) {
-                Some(p) => p,
-                None => return fail("action_unavailable", "click: missing point", false),
-            };
-            let button = button_code(params);
-            let clicks = params.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 20) as u32;
-            let modifiers = parse_modifier_list(params.get("modifiers"));
-            let strategy = params.get("strategy").and_then(|v| v.as_str()).unwrap_or("auto");
-            let expected_pid = params
-                .get("expected_pid")
-                .and_then(|v| v.as_i64())
-                .or_else(|| params.get("app_ref").and_then(|r| r.get("pid")).and_then(|v| v.as_i64()));
-
-            // 无修饰键且策略允许 a11y 时优先走元素级 Press（后台可用、不依赖焦点）。
-            if modifiers.is_empty() && (strategy == "auto" || strategy == "a11y") {
-                let hit = element_at_point(ac, &json!({"x": x, "y": y})).await;
-                let mut matched_native: Option<String> = None;
-                if let Some(res) = hit.get("result").filter(|r| r.is_object()) {
-                    let owner = res.get("owner_pid").and_then(|v| v.as_i64());
-                    let pid_ok = expected_pid.map(|ep| owner == Some(ep)).unwrap_or(true);
-                    if pid_ok {
-                        matched_native = res.get("native").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    }
-                }
-                if let Some(native) = matched_native {
-                    let ax = element_perform_action(ac, &json!({"native": native, "action": "Press"})).await;
-                    if ax.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        return json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "a11y"}});
-                    }
-                    if strategy == "a11y" {
-                        return ax;
-                    }
-                    // strategy=auto：a11y 失败且未发出事件时回落到坐标注入。
-                } else if strategy == "a11y" {
-                    return fail("action_unavailable", "click: no accessible element at point for strategy=a11y", false);
-                }
-            }
-
-            // 原始坐标点击：若给了 expected_pid，先用 KWin 几何核对目标点窗口归属（未点击前 fail-closed）。
-            let geoms = kwin::list_window_geometries().await;
-            if !geoms.is_empty() {
-                if let Some(exp) = expected_pid {
-                    let top_pid = kwin::top_pid_at(x, y, &geoms);
-                    if top_pid != Some(exp) {
-                        return fail(
-                            "action_unavailable",
-                            &format!("click: window at point ({top_pid:?}) does not match expected_pid {exp}"),
-                            false,
-                        );
-                    }
-                }
-            }
-            let _ = kwin::activate_window_at(x, y).await;
-            match portal::click(x, y, button, clicks, modifiers).await {
-                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "event"}}),
-                Err(e) => fail("action_unavailable", &format!("click: {e}"), false),
-            }
-        }
+        "click" => return do_click_step(ac, params).await,
         // 滚动：point + direction + amount(0..100) → pointer axis。
-        "scroll" => {
-            // 滚轮语义用离散步进（NotifyPointerAxisDiscrete）：整数步进与真实滚轮一致，
-            // 避免 continuous axis 小数 delta 在不同合成器上被量化丢失。
-            let amount = params.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let dir = params.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-            let (x, y) = match point_of(params) {
-                Some(p) => p,
-                None => return fail("action_unavailable", "scroll: missing point", false),
-            };
-            // KWin fakeinput 的 axis 走的是 deltaV120=0 分支（pointer.cpp: sendAxis），
-            // 即被当作「finger/continuous scroll」的像素级 delta，而不是滚轮格数。
-            // 实测 steps=3 只等于 3 像素（肉眼不可见），必须按像素量级放大：
-            // amount(0..100) → 每单位 40px（amount=10 ≈ 400px，约一屏的 1/4）。
-            let mag = (amount.clamp(1.0, 100.0) * 40.0).round() as i32;
-            let (horiz, steps) = match dir {
-                "up" => (false, -mag),
-                "down" => (false, mag),
-                "left" => (true, -mag),
-                "right" => (true, mag),
-                _ => (false, mag),
-            };
-            // KWin 的 PointerInterface::sendAxis 直接读 d->focusedSurface，没有就静默丢弃；
-            // 与 notifyPointerMotion/notifyPointerButton 不同，axis 自己不会更新 pointer focus。
-            // 因此滚动前先把指针移到目标点（等价于真实用户把鼠标停在内容上再滚轮）。
-            let _ = portal::move_pointer(x, y).await;
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            match portal::scroll_discrete(horiz, steps).await {
-                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
-                Err(e) => fail("action_unavailable", &format!("scroll: {e}"), false),
-            }
-        }
+        "scroll" => return do_scroll_step(ac, params).await,
         // 键盘组合键：text 如 "ctrl+a"/"return"。
         // 客户端实际 wire 方法名为 press_key / press_key_to_app（保留 key 别名兼容旧调用方）。
         "press_key" | "key" => {
@@ -1786,8 +1902,10 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
         "cancel_input_holds" => {
             let sk = params.get("session_key").and_then(|v| v.as_str());
             let had = portal::cancel_hold(sk);
+            takeover::bump_epoch_manual();
             json!({"ok": true, "result": {"cancelled": had}})
         }
+        "act_batch" => do_act_batch_step(ac, params).await,
         other => fail("method_not_found", &format!("method not implemented: {other}"), false),
     }
 }
@@ -1803,6 +1921,7 @@ fn png_raster_size(png: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn main() {
+    takeover::start_evdev_monitor();
     let args: Vec<String> = std::env::args().collect();
     let mut socket_path = String::new();
     let mut i = 1;
@@ -2059,6 +2178,23 @@ mod tests {
         // ok:true 原样通过
         let ok_res = json!({"ok": true, "result": 123});
         assert_eq!(normalize_wire_response(ok_res), json!({"ok": true, "result": 123}));
+    }
+
+    #[test]
+    fn fail_maps_user_takeover_to_dedicated_code_and_unsent() {
+        let f = fail("action_unavailable", "click: user_takeover: epoch_changed_by_local_input", true);
+        assert_eq!(f["error"]["code"], json!("user_takeover"));
+        assert_eq!(f["error"]["details"]["action_sent"], json!(false));
+        assert_eq!(f["error"]["details"]["reason"], json!("local_input_takeover"));
+    }
+
+    #[test]
+    fn act_batch_step_validation_enforces_1_to_16_bounds() {
+        assert!(validate_batch_steps(&json!({})).is_err());
+        assert!(validate_batch_steps(&json!({"steps": []})).is_err());
+        let big: Vec<Value> = (0..17).map(|_| json!({"op": "wait", "ms": 1})).collect();
+        assert!(validate_batch_steps(&json!({"steps": big})).is_err());
+        assert!(validate_batch_steps(&json!({"steps": [{"op": "wait", "ms": 1}]})).is_ok());
     }
 
     #[test]
