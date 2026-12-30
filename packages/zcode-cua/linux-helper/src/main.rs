@@ -700,7 +700,7 @@ async fn list_windows(ac: &AccessibilityConnection, apps: &[App], app_ref: &Valu
 async fn application_info(_ac: &AccessibilityConnection, apps: &[App], app_ref: &Value) -> Value {
     let i = match find_app(apps, app_ref) {
         Some(i) => i,
-        None => return json!({"ok": false, "error": "app_not_found"}),
+        None => return fail("element_unavailable", "app not found (target app could not be resolved)", false),
     };
     let a = &apps[i];
     json!({"ok": true, "result": {
@@ -1031,7 +1031,7 @@ async fn element_at_point(ac: &AccessibilityConnection, params: &Value) -> Value
     let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let apps = match list_apps(ac).await {
         Ok(a) => a,
-        Err(e) => return json!({ "ok": false, "error": e }),
+        Err(e) => return fail("action_unavailable", &format!("element_at_point: {e}"), false),
     };
     // KWin 真实几何：按 pid 索引，用于把屏幕坐标平移成窗口局部坐标。
     let geoms = kwin::list_window_geometries().await;
@@ -1128,6 +1128,159 @@ fn fail(code: &str, message: &str, action_sent: bool) -> Value {
     }})
 }
 
+/// 与客户端 PermissionBrokerClient 的 isValidErrorEnvelope 完全对齐的校验。
+pub(crate) fn is_valid_error_envelope(err: &Value) -> bool {
+    let Value::Object(map) = err else { return false };
+    let valid_msg = match map.get("message") {
+        None => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => return false,
+    };
+    let valid_code = match map.get("code") {
+        None => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => return false,
+    };
+    match map.get("details") {
+        None => {}
+        Some(Value::Object(_)) => {}
+        Some(_) => return false,
+    }
+    valid_msg || valid_code
+}
+
+/// 出口兜底规范化：确保任何 ok:false 响应的 error 都是客户端认可的对象信封，
+/// 且 details 内明确带 action_sent（客户端对缺省 action_sent 不会按 false 处理）。
+pub(crate) fn normalize_wire_response(mut r: Value) -> Value {
+    if r.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+        return r;
+    }
+    let err = r.get("error").cloned().unwrap_or(Value::Null);
+    if is_valid_error_envelope(&err) {
+        if let Some(obj) = r.get_mut("error").and_then(|e| e.as_object_mut()) {
+            let details = obj.entry("details").or_insert_with(|| json!({}));
+            if let Some(dobj) = details.as_object_mut() {
+                dobj.entry("action_sent").or_insert(json!(false));
+            }
+        }
+        return r;
+    }
+    let raw_msg = match &err {
+        Value::String(s) if !s.trim().is_empty() => s.clone(),
+        Value::Object(m) => m
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("broker request failed")
+            .to_string(),
+        _ => "broker request failed".to_string(),
+    };
+    let lower = raw_msg.to_lowercase();
+    let code = if lower.contains("needs_grant") || lower.contains("not authorized") || lower.contains("permission denied") {
+        "not_authorized"
+    } else if lower.contains("method not implemented") {
+        "method_not_found"
+    } else {
+        "action_unavailable"
+    };
+    r["error"] = json!({
+        "message": raw_msg,
+        "code": code,
+        "details": {"action_sent": false, "reason": "not_sent"}
+    });
+    r
+}
+
+/// 从 app_ref 解析目标 pid（pid 直接给，或经 AT-SPI 应用列表按 name/bundle_id 匹配）。
+async fn resolve_app_ref_pid(ac: &AccessibilityConnection, app_ref: &Value) -> Option<i64> {
+    if let Some(pid) = app_ref.get("pid").and_then(|v| v.as_i64()).filter(|p| *p > 0) {
+        return Some(pid);
+    }
+    if app_ref.get("name").is_none() && app_ref.get("bundle_id").is_none() {
+        return None;
+    }
+    let apps = list_apps(ac).await.ok()?;
+    find_app(&apps, app_ref).and_then(|i| {
+        let pid = apps[i].pid;
+        (pid > 0).then_some(pid)
+    })
+}
+
+/// press_key_to_app / type_text_to_app / hold_key_to_app 公共的目标窗口前置逻辑。
+/// 前置失败一律在发送按键前返回 action_sent=false。
+async fn focus_app_for_input(
+    method: &str,
+    ac: &AccessibilityConnection,
+    params: &Value,
+) -> Result<i64, Value> {
+    let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
+    let Some(pid) = resolve_app_ref_pid(ac, &app_ref).await else {
+        return Err(fail(
+            "action_unavailable",
+            &format!("{method}: app_ref with pid or resolvable name required on Linux"),
+            false,
+        ));
+    };
+    match kwin::activate_window_by_pid(pid).await {
+        Some(true) => {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            Ok(pid)
+        }
+        Some(false) => Err(fail(
+            "action_unavailable",
+            &format!("{method}: target app pid {pid} has no window to focus"),
+            false,
+        )),
+        None => Err(fail(
+            "action_unavailable",
+            &format!("{method}: cannot focus target app pid {pid} (KWin scripting unavailable)"),
+            false,
+        )),
+    }
+}
+
+/// list_windows 的纯转换逻辑（KWin 几何列表 → 客户端窗口条目），独立便于单测。
+fn build_kwin_windows(geoms: &[kwin::WindowGeometry], apps: &[App]) -> Vec<Value> {
+    let mut items = Vec::new();
+    for (i, g) in geoms.iter().enumerate() {
+        let app_name = apps
+            .iter()
+            .find(|a| a.pid == g.pid)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| g.resource_class.clone());
+        let (bx, by, bw, bh) = g.client;
+        items.push(json!({
+            "index": i,
+            "window_id": Value::Null,
+            "title": g.caption,
+            "bounds": [bx, by, bw, bh],
+            "main": g.focused || i == 0,
+            "focused": g.focused,
+            "onscreen": !g.minimized,
+            "pid": g.pid,
+            "app_name": app_name,
+        }));
+    }
+    items
+}
+
+/// 判断 app_ref 是否匹配指定窗口（用于 list_windows 过滤）。
+fn window_matches_app_ref(g: &kwin::WindowGeometry, app_ref: &Value, apps: &[App]) -> bool {
+    if app_ref.is_null() || app_ref.as_object().map(|m| m.is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if let Some(pid) = app_ref.get("pid").and_then(|v| v.as_i64()) {
+        return g.pid == pid;
+    }
+    if let Some(idx) = find_app(apps, app_ref) {
+        return g.pid == apps[idx].pid;
+    }
+    if let Some(n) = app_ref.get("name").and_then(|v| v.as_str()).or_else(|| app_ref.get("bundle_id").and_then(|v| v.as_str())) {
+        return g.resource_class.eq_ignore_ascii_case(n);
+    }
+    true
+}
+
 /// 坐标级输入注入尚未实现（需 portal）。fail-closed。
 
 /// 从 params.point 取逻辑坐标（x,y）。
@@ -1153,12 +1306,11 @@ fn parse_modifier_list(v: Option<&Value>) -> Vec<i32> {
         _ => return out,
     };
     for part in text.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let ks = match part.to_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "win" => 0xFFEB, // Super_L
-            "opt" | "option" | "alt" => 0xFFE9,                     // Alt_L
-            "ctrl" | "control" => 0xFFE3,                           // Control_L
-            "shift" => 0xFFE1,                                      // Shift_L
-            _ => continue,
+        let Some(ks) = portal::modifier_keysym(part).or_else(|| match part.to_lowercase().as_str() {
+            "opt" | "option" => Some(0xFFE9),
+            _ => None,
+        }) else {
+            continue;
         };
         if !out.contains(&ks) {
             out.push(ks);
@@ -1188,21 +1340,38 @@ fn button_code(params: &Value) -> i32 {
 
 /// 解析 key 工具的组合键字符串（如 "ctrl+a"、"shift+tab"、"return"）为 keysym 事件序列。
 fn parse_chord(text: &str) -> Result<Vec<(i32, bool)>, String> {
-    let parts: Vec<&str> = text.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
+    let t = text.trim();
+    if t.is_empty() {
         return Err("empty key text".into());
     }
-    let (mods, key) = parts.split_at(parts.len() - 1);
+    let mut parts: Vec<String> = t.split('+').map(|s| s.trim().to_string()).collect();
+    // 末尾 '+' 表示 '+' 键本身（例如 "+" 或 "ctrl++"），不能被空段过滤直接丢掉。
+    let mut plus_key = false;
+    if parts.len() > 1 && parts.last().map(|s| s.is_empty()).unwrap_or(false) {
+        parts.pop();
+        plus_key = true;
+    }
+    parts.retain(|p| !p.is_empty());
+    if parts.is_empty() {
+        plus_key = true;
+    }
+    let key_name = if plus_key {
+        "+".to_string()
+    } else {
+        parts.pop().unwrap_or_default()
+    };
     let mut ev = Vec::new();
     let mut mod_ks = Vec::new();
-    for m in mods {
+    for m in &parts {
         let ks = portal::modifier_keysym(m)
             .ok_or_else(|| format!("unknown modifier {m:?}"))?;
         mod_ks.push(ks);
         ev.push((ks, true));
     }
-    let key_ks = portal::named_key_keysym(key[0])
-        .ok_or_else(|| format!("unknown key {:?}", key[0]))?;
+    // 主键支持普通键名，也支持单独按修饰键（如 "ctrl" / "shift"）。
+    let key_ks = portal::named_key_keysym(&key_name)
+        .or_else(|| portal::modifier_keysym(&key_name))
+        .ok_or_else(|| format!("unknown key {key_name:?}"))?;
     ev.push((key_ks, true));
     ev.push((key_ks, false));
     for ks in mod_ks.into_iter().rev() {
@@ -1232,19 +1401,38 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
     match method {
         "list_applications" => match list_apps(ac).await {
             Ok(apps) => {
-                let arr: Vec<Value> = apps
-                    .iter()
-                    .map(|a| {
-                        json!({
-                            "name": a.name, "bundle_id": Value::Null, "pid": a.pid,
-                            "active": false, "aumid": Value::Null
-                        })
-                    })
-                    .collect();
-                // SDK inventory 期望裸数组（或 {apps:[...]}）
+                // 优先以 KWin 真实窗口确定有哪些可操作应用及真实 active 状态，再合并其余 AT-SPI 应用。
+                let geoms = kwin::list_window_geometries().await;
+                let mut seen_pids: Vec<i64> = Vec::new();
+                let mut arr: Vec<Value> = Vec::new();
+                for g in &geoms {
+                    if seen_pids.contains(&g.pid) {
+                        continue;
+                    }
+                    seen_pids.push(g.pid);
+                    let name = apps
+                        .iter()
+                        .find(|a| a.pid == g.pid)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| g.resource_class.clone());
+                    let active = geoms.iter().any(|w| w.pid == g.pid && w.focused);
+                    arr.push(json!({
+                        "name": name, "bundle_id": Value::Null, "pid": g.pid,
+                        "active": active, "aumid": Value::Null
+                    }));
+                }
+                for a in &apps {
+                    if seen_pids.contains(&a.pid) {
+                        continue;
+                    }
+                    arr.push(json!({
+                        "name": a.name, "bundle_id": Value::Null, "pid": a.pid,
+                        "active": false, "aumid": Value::Null
+                    }));
+                }
                 json!({"ok": true, "result": arr})
             }
-            Err(e) => json!({"ok": false, "error": e}),
+            Err(e) => fail("action_unavailable", &format!("list_applications: {e}"), false),
         },
         "capture_app" => {
             let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
@@ -1255,24 +1443,43 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
             match list_apps(ac).await {
                 Ok(apps) => match capture_app(ac, &apps, &app_ref, include_screenshot).await {
                     Ok(v) => json!({"ok": true, "result": v}),
-                    Err(e) => json!({"ok": false, "error": e}),
+                    Err(e) => {
+                        // 附带客户端 resolveExpectedPid 重试匹配短语，同时保证错误信封合法。
+                        let msg = if e.contains("not found") {
+                            format!("{e} (target app could not be resolved)")
+                        } else {
+                            e
+                        };
+                        fail("element_unavailable", &msg, false)
+                    }
                 },
-                Err(e) => json!({"ok": false, "error": e}),
+                Err(e) => fail("action_unavailable", &format!("capture_app: {e}"), false),
             }
         }
         "list_windows" => match list_apps(ac).await {
             Ok(apps) => {
                 let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
-                list_windows(ac, &apps, &app_ref).await
+                let geoms = kwin::list_window_geometries().await;
+                if !geoms.is_empty() {
+                    let filtered: Vec<kwin::WindowGeometry> = geoms
+                        .iter()
+                        .filter(|g| window_matches_app_ref(g, &app_ref, &apps))
+                        .cloned()
+                        .collect();
+                    let items = build_kwin_windows(&filtered, &apps);
+                    json!({"ok": true, "result": {"items": items, "windows": items}})
+                } else {
+                    list_windows(ac, &apps, &app_ref).await
+                }
             }
-            Err(e) => json!({"ok": false, "error": e}),
+            Err(e) => fail("action_unavailable", &format!("list_windows: {e}"), false),
         },
         "application_info" => match list_apps(ac).await {
             Ok(apps) => {
                 let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
                 application_info(ac, &apps, &app_ref).await
             }
-            Err(e) => json!({"ok": false, "error": e}),
+            Err(e) => fail("action_unavailable", &format!("application_info: {e}"), false),
         },
         // 只移动指针（绝对坐标，逻辑像素）。供 agent 精确定位/测试使用。
         "move_pointer" => {
@@ -1292,7 +1499,7 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
         // 系统级授权状态：accessibility=AT-SPI（能读树即 granted）；screen_recording/输入注入
         // =xdg-desktop-portal RemoteDesktop（已授权会话存在即 granted）。
         "permission_status" => {
-            let granted = portal::has_session().await;
+            let granted = portal::has_granted_access().await;
             json!({"ok": true, "result": {
                 "accessibility": "granted",
                 "screen_recording": if granted { "granted" } else { "denied" },
@@ -1316,13 +1523,56 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
                 None => return fail("action_unavailable", "click: missing point", false),
             };
             let button = button_code(params);
-            let clicks = params.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            // Wayland 约束：portal 注入只送达 seat 焦点窗口，不是坐标命中的窗口。
-            // 坐标点击前先尽量激活覆盖该坐标的窗口（KWin 脚本接口，尽力而为；
-            // 非 KWin 或失败则跳过——与直接注入同一窗口时行为不变）。
+            let clicks = params.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 20) as u32;
+            let modifiers = parse_modifier_list(params.get("modifiers"));
+            let strategy = params.get("strategy").and_then(|v| v.as_str()).unwrap_or("auto");
+            let expected_pid = params
+                .get("expected_pid")
+                .and_then(|v| v.as_i64())
+                .or_else(|| params.get("app_ref").and_then(|r| r.get("pid")).and_then(|v| v.as_i64()));
+
+            // 无修饰键且策略允许 a11y 时优先走元素级 Press（后台可用、不依赖焦点）。
+            if modifiers.is_empty() && (strategy == "auto" || strategy == "a11y") {
+                let hit = element_at_point(ac, &json!({"x": x, "y": y})).await;
+                let mut matched_native: Option<String> = None;
+                if let Some(res) = hit.get("result").filter(|r| r.is_object()) {
+                    let owner = res.get("owner_pid").and_then(|v| v.as_i64());
+                    let pid_ok = expected_pid.map(|ep| owner == Some(ep)).unwrap_or(true);
+                    if pid_ok {
+                        matched_native = res.get("native").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    }
+                }
+                if let Some(native) = matched_native {
+                    let ax = element_perform_action(ac, &json!({"native": native, "action": "Press"})).await;
+                    if ax.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        return json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "a11y"}});
+                    }
+                    if strategy == "a11y" {
+                        return ax;
+                    }
+                    // strategy=auto：a11y 失败且未发出事件时回落到坐标注入。
+                } else if strategy == "a11y" {
+                    return fail("action_unavailable", "click: no accessible element at point for strategy=a11y", false);
+                }
+            }
+
+            // 原始坐标点击：若给了 expected_pid，先用 KWin 几何核对目标点窗口归属（未点击前 fail-closed）。
+            let geoms = kwin::list_window_geometries().await;
+            if !geoms.is_empty() {
+                if let Some(exp) = expected_pid {
+                    let top_pid = kwin::top_pid_at(x, y, &geoms);
+                    if top_pid != Some(exp) {
+                        return fail(
+                            "action_unavailable",
+                            &format!("click: window at point ({top_pid:?}) does not match expected_pid {exp}"),
+                            false,
+                        );
+                    }
+                }
+            }
             let _ = kwin::activate_window_at(x, y).await;
-            match portal::click(x, y, button, clicks).await {
-                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
+            match portal::click(x, y, button, clicks, modifiers).await {
+                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "event"}}),
                 Err(e) => fail("action_unavailable", &format!("click: {e}"), false),
             }
         }
@@ -1359,26 +1609,61 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
             }
         }
         // 键盘组合键：text 如 "ctrl+a"/"return"。
-        "key" => {
+        // 客户端实际 wire 方法名为 press_key / press_key_to_app（保留 key 别名兼容旧调用方）。
+        "press_key" | "key" => {
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
             match parse_chord(text) {
                 Ok(events) => match portal::key_events(events).await {
                     Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
-                    Err(e) => fail("action_unavailable", &format!("key: {e}"), false),
+                    Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
                 },
-                Err(e) => fail("action_unavailable", &format!("key: {e}"), false),
+                Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
             }
         }
-        // 文本输入（app 级/全局）：text → keysym 序列。非 ASCII 暂不支持。
-        "type" | "paste" => {
-            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let events = portal::text_to_key_events(text);
-            if events.is_empty() && !text.is_empty() {
-                return fail("action_unavailable", &format!("{method}: text not representable as keysyms (non-ASCII)"), false);
+        "press_key_to_app" => {
+            if let Err(e) = focus_app_for_input(method, ac, params).await {
+                return e;
             }
-            match portal::key_events(events).await {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            match parse_chord(text) {
+                Ok(events) => match portal::key_events(events).await {
+                    Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
+                    Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
+                },
+                Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
+            }
+        }
+        "type_text" | "type" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                return json!({"ok": true, "result": {"action_sent": false, "reason": "empty_text"}});
+            }
+            match portal::type_text(text).await {
                 Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
                 Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
+            }
+        }
+        "type_text_to_app" => {
+            if let Err(e) = focus_app_for_input(method, ac, params).await {
+                return e;
+            }
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                return json!({"ok": true, "result": {"action_sent": false, "reason": "empty_text"}});
+            }
+            match portal::type_text(text).await {
+                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
+                Err(e) => fail("action_unavailable", &format!("{method}: {e}"), false),
+            }
+        }
+        "paste" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                return json!({"ok": true, "result": {"action_sent": false, "reason": "empty_text"}});
+            }
+            match portal::paste(text).await {
+                Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted"}}),
+                Err(e) => fail("action_unavailable", &format!("paste: {e}"), false),
             }
         }
         // 抓屏：portal ScreenCast → PipeWire → gstreamer 转 PNG。
@@ -1487,7 +1772,8 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
                 None => return fail("action_unavailable", &format!("hold_key: unsupported key {text:?}"), false),
             };
             let ms = (duration * 1000.0).clamp(0.0, 30_000.0) as u64;
-            match portal::hold_key(keysym, ms).await {
+            let session_key = params.get("session_key").and_then(|v| v.as_str()).unwrap_or("");
+            match portal::hold_key(keysym, ms, session_key).await {
                 Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "held_seconds": ms as f64 / 1000.0}}),
                 Err(e) if e == "cancelled" => json!({"ok": false, "error": {
                     "message": "hold_key cancelled", "code": "cancelled",
@@ -1498,10 +1784,11 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
         }
         // 控制通道：取消进行中的 hold（broker 在另一条连接上调用）。
         "cancel_input_holds" => {
-            let had = portal::cancel_hold();
+            let sk = params.get("session_key").and_then(|v| v.as_str());
+            let had = portal::cancel_hold(sk);
             json!({"ok": true, "result": {"cancelled": had}})
         }
-        other => json!({"ok": false, "error": format!("method not implemented: {other}")}),
+        other => fail("method_not_found", &format!("method not implemented: {other}"), false),
     }
 }
 
@@ -1573,7 +1860,14 @@ fn main() {
             Ok(s) => s,
             Err(_) => continue,
         };
+        // 连接并发上限保护：超出上限直接关闭新连接，防止无界线程与 AT-SPI 连接耗尽。
+        let Some(permit) = ConnPermit::try_acquire() else {
+            eprintln!("[cua-helper] connection limit reached; closing new socket connection");
+            drop(stream);
+            continue;
+        };
         std::thread::spawn(move || {
+            let _permit = permit;
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1598,13 +1892,48 @@ fn main() {
     }
 }
 
+const MAX_CLIENT_CONNECTIONS: usize = 64;
+const CUA_BROKER_IPC_VERSION: i64 = 3;
+
+static ACTIVE_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ConnPermit;
+impl ConnPermit {
+    fn try_acquire() -> Option<Self> {
+        loop {
+            let cur = ACTIVE_CONNECTIONS.load(std::sync::atomic::Ordering::SeqCst);
+            if cur >= MAX_CLIENT_CONNECTIONS {
+                return None;
+            }
+            if ACTIVE_CONNECTIONS
+                .compare_exchange(
+                    cur,
+                    cur + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return Some(Self);
+            }
+        }
+    }
+}
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn handle_conn(
     stream: std::os::unix::net::UnixStream,
     ac: AccessibilityConnection,
 ) -> std::io::Result<()> {
-    stream.set_read_timeout(None).ok();
+    // 空闲连接读超时 120s：只作用于等待下一行请求的时间，不影响正在执行的 dispatch。
+    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut writer = stream.try_clone()?;
     let reader = BufReader::new(stream);
+    let mut authed = false;
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
@@ -1616,7 +1945,9 @@ async fn handle_conn(
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => {
-                let _ = writeln!(writer, "{}", json!({"ok": false, "error": "invalid json"}));
+                let bad = json!({"id": 0, "ok": false, "error": {"message": "invalid json", "code": "invalid_request", "details": {"action_sent": false}}});
+                let _ = writeln!(writer, "{}", bad);
+                let _ = writer.flush();
                 continue;
             }
         };
@@ -1627,19 +1958,141 @@ async fn handle_conn(
             .unwrap_or("")
             .to_string();
         let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        let mut close_after = false;
         let resp = if method == "authenticate" {
-            json!({"id": id, "ok": true})
-        } else if method == "broker_info" || method == "ping" {
-            json!({"id": id, "ok": true, "result": {"ok": true, "platform": "linux", "helper": "cua-linux-helper"}})
-        } else {
-            let mut r = dispatch(&method, &params, &ac).await;
-            if let Some(o) = r.as_object_mut() {
-                o.insert("id".into(), id);
+            let client_ver = params.get("clientApiVersion").and_then(|v| v.as_i64());
+            if let Some(v) = client_ver {
+                if v > CUA_BROKER_IPC_VERSION {
+                    close_after = true;
+                    json!({"id": id, "ok": false, "error": {
+                        "message": format!("Computer Use broker IPC version {CUA_BROKER_IPC_VERSION} is older than the client's {v}; upgrade ZCode/Helper and retry"),
+                        "code": "version_mismatch",
+                        "details": {"action_sent": false}
+                    }})
+                } else {
+                    authed = true;
+                    json!({"id": id, "ok": true})
+                }
+            } else {
+                authed = true;
+                json!({"id": id, "ok": true})
             }
-            r
+        } else if method == "broker_info" || method == "ping" {
+            // 与官方 broker 一致：ping / broker_info 探活允许在认证前调用（TS 探针直接发 ping）。
+            json!({"id": id, "ok": true, "result": {"ok": true, "platform": "linux", "helper": "cua-linux-helper"}})
+        } else if !authed {
+            close_after = true;
+            json!({"id": id, "ok": false, "error": {
+                "message": "authenticate required before broker method calls",
+                "code": "not_authorized",
+                "details": {"action_sent": false}
+            }})
+        } else {
+            let r = dispatch(&method, &params, &ac).await;
+            normalize_wire_response(r)
         };
+        let mut resp = resp;
+        if let Some(o) = resp.as_object_mut() {
+            o.insert("id".into(), id);
+        }
         let _ = writeln!(writer, "{}", resp);
         let _ = writer.flush();
+        if close_after {
+            break;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chord_handles_modifiers_trailing_plus_and_named_keys() {
+        let ev = parse_chord("ctrl+a").unwrap();
+        assert_eq!(ev, vec![(0xFFE3, true), (0x61, true), (0x61, false), (0xFFE3, false)]);
+
+        // "+" 键本身不能被 '+' 分隔符吞掉
+        let plus = parse_chord("+").unwrap();
+        assert_eq!(plus, vec![(0x2B, true), (0x2B, false)]);
+        let ctrl_plus = parse_chord("ctrl++").unwrap();
+        assert_eq!(ctrl_plus, vec![(0xFFE3, true), (0x2B, true), (0x2B, false), (0xFFE3, false)]);
+
+        // 单按修饰键（如单独 Ctrl）
+        let solo_ctrl = parse_chord("ctrl").unwrap();
+        assert_eq!(solo_ctrl, vec![(0xFFE3, true), (0xFFE3, false)]);
+
+        // X11 键名别名与大小写
+        let ret = parse_chord("Shift+Return").unwrap();
+        assert_eq!(ret[1], (0xFF0D, true));
+        assert!(parse_chord("").is_err());
+        assert!(parse_chord("not_a_real_key_xyz").is_err());
+    }
+
+    #[test]
+    fn error_envelope_matches_client_is_valid_error_envelope() {
+        // 字符串 error 原是不合法信封 -> 规范化为对象且带 code/message/action_sent
+        let bad = json!({"id": 9, "ok": false, "error": "app not found"});
+        assert!(!is_valid_error_envelope(&bad["error"]));
+        let fixed = normalize_wire_response(bad);
+        assert!(is_valid_error_envelope(&fixed["error"]));
+        assert_eq!(fixed["error"]["message"], "app not found");
+        assert_eq!(fixed["error"]["details"]["action_sent"], json!(false));
+
+        // details 为 null 或 action_sent 缺失都不合规/需补全
+        let null_details = json!({"ok": false, "error": {"message": "x", "details": null}});
+        let fixed_null = normalize_wire_response(null_details);
+        assert!(is_valid_error_envelope(&fixed_null["error"]));
+        assert_eq!(fixed_null["error"]["details"]["action_sent"], json!(false));
+
+        let valid_missing_sent = json!({"ok": false, "error": {"message": "x", "code": "action_unavailable", "details": {"reason": "no"}}});
+        let fixed_valid = normalize_wire_response(valid_missing_sent);
+        assert_eq!(fixed_valid["error"]["details"]["action_sent"], json!(false));
+
+        // 已规范的 action_sent:true 保留不篡改
+        let sent_true = json!({"ok": false, "error": {"message": "cancelled", "code": "cancelled", "details": {"action_sent": true}}});
+        let kept = normalize_wire_response(sent_true);
+        assert_eq!(kept["error"]["details"]["action_sent"], json!(true));
+
+        // ok:true 原样通过
+        let ok_res = json!({"ok": true, "result": 123});
+        assert_eq!(normalize_wire_response(ok_res), json!({"ok": true, "result": 123}));
+    }
+
+    #[test]
+    fn modifier_list_accepts_string_and_array() {
+        let a = parse_modifier_list(Some(&json!("ctrl+shift")));
+        let b = parse_modifier_list(Some(&json!(["ctrl", "shift"])));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 2);
+        let c = parse_modifier_list(Some(&json!("opt")));
+        assert_eq!(c, vec![0xFFE9]);
+    }
+
+    #[test]
+    fn kwin_window_list_mapping_uses_real_flags() {
+        let geoms = vec![
+            kwin::WindowGeometry {
+                resource_class: "kcalc".into(),
+                caption: "Calculator".into(),
+                pid: 321,
+                frame: (10.0, 10.0, 500.0, 500.0),
+                client: (10.0, 40.0, 500.0, 470.0),
+                minimized: false,
+                focused: true,
+            },
+        ];
+        let items = build_kwin_windows(&geoms, &[]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["focused"], json!(true));
+        assert_eq!(items[0]["onscreen"], json!(true));
+        assert_eq!(items[0]["main"], json!(true));
+        assert_eq!(items[0]["app_name"], json!("kcalc"));
+        assert_eq!(items[0]["bounds"], json!([10.0, 40.0, 500.0, 470.0]));
+        assert!(window_matches_app_ref(&geoms[0], &json!({"pid": 321}), &[]));
+        assert!(!window_matches_app_ref(&geoms[0], &json!({"pid": 999}), &[]));
+        assert!(window_matches_app_ref(&geoms[0], &json!({}), &[]));
+    }
 }

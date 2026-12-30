@@ -44,8 +44,11 @@ NDJSON，每行一条消息：
 | `click` | `point{x,y}` + `button`(left/right/middle) + `clicks` | portal RemoteDesktop |
 | `scroll` | 坐标滚动：`point{x,y}` + `direction` + `amount`(0-100 → 像素 delta) | portal（权授权）|
 | `element_scroll` | 元素滚动：`native` + `direction` + `amount`(0-100 → 滚动条动作次数) | AT-SPI（零授权）|
-| `key` | 组合键字符串，如 `ctrl+a` / `return` / `shift+tab` | portal |
-| `type` / `paste` | 文本 → keysym 序列（仅 ASCII，非 ASCII fail-closed） | portal |
+| `press_key`（别名 `key`） | 组合键字符串，如 `ctrl+a` / `return` / `shift+tab` / `+`；中途失败保底释放已按下键 | portal |
+| `press_key_to_app` | 同上 + `app_ref`；先 KWin 前置目标窗口并校验，失败 `action_sent:false` 不发送 | portal + KWin |
+| `type_text`（别名 `type`） | 文本输入：纯 ASCII 用 keysym 序列；含中文/非 ASCII 自动走剪贴板粘贴，绝不静默丢字 | portal |
+| `type_text_to_app` | 先 KWin 前置目标窗口（同上）再 `type_text` | portal + KWin |
+| `paste` | 原生剪贴板粘贴：保存旧剪贴板 → 写入文本 → Ctrl+V → 还原旧剪贴板 | portal + Klipper D-Bus |
 | `screenshot` | PNG + `{raster_size,logical_size,scale,coordinate_note}` | portal ScreenCast |
 | `permission_status` | `{accessibility,screen_recording,grant_owner,needs_grant}` | portal |
 | `request_access` | 主动触发 portal 授权（一次弹窗，之后凭 app_id 记忆） | portal |
@@ -110,4 +113,4 @@ sudo install -m 0755 target/release/cua-linux-helper /usr/local/bin/cua-linux-he
 - ✅ portal：抓屏（PNG，带 scale 元信息）、光标移动、点击、滚动、键盘、文本
 - ✅ 授权：`request_access` 一次弹窗 + app_id 记忆，`permission_status` 真值化
 - ✅ KWin：窗口几何校准、按坐标激活顶层窗口
-- ✅ 全部方法已实现并实测通过
+- ✅ `press_key`/`type_text` 等客户端真实 wire 方法已对齐并通过进程级契约测试

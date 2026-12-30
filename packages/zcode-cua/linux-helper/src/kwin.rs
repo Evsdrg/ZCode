@@ -1,141 +1,39 @@
-// KWin（KDE Wayland）窗口激活辅助。
+// KWin（KDE Wayland）窗口激活与几何读取辅助。
 //
 // 背景：Wayland 下 portal 的输入注入只送到 seat 焦点窗口，不送到坐标命中的窗口。
 // 坐标点击一个非焦点窗口会把事件打到别的应用上。桌面 Host 无此问题（mac/win 有
 // 进程级注入路由），Linux 必须先把目标窗口提到焦点再注入。
 //
-// 实现：KWin 的 /Scripting D-Bus 接口可以加载一次性 JS 脚本，按窗口几何找到覆盖
-// 指定坐标的顶层窗口并置 activation。只覆盖 KWin；其它合成器（GNOME/Mutter 等）
-// 没有等价接口，本模块全部调用返回 Ok(None)（尽力而为，不影响注入主链路）。
-//
-// 脚本生命周期：loadScript 返回脚本 id，start 执行。执行完的脚本仍留在 KWin 里，
-// 加载时用固定文件名会报 "already loaded"——因此每次生成唯一路径，并在执行后
-// unloadScript 清理。KWin 脚本 API 见 org.kde.KWin /Scripting。
+// 实现：KWin 的 /Scripting D-Bus 接口加载一次性 JS 脚本读取窗口信息或激活窗口。
+// 脚本 print() 输出经单个 `journalctl -f` 跟随流实时读回（以 __DONE__ 结束标记收尾），
+// 替代原先最多 8 次轮询 journalctl 的做法，避免每次窗口查询耗时数秒并刷历史日志。
+// 只覆盖 KWin；其它合成器（GNOME/Mutter 等）返回空集合/None，调用方按降级策略处理。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 一个 KWin 顶层窗口的真实屏幕几何（逻辑坐标）。
 #[derive(Debug, Clone)]
 pub struct WindowGeometry {
-    /// 窗口类（如 "org.kde.kcalc"）。当前仅用于人工诊断，保留以便后续按类名匹配。
-    #[allow(dead_code)]
+    /// 窗口类（如 "org.kde.kcalc"），用于列表展示与资源类标识。
     pub resource_class: String,
-    /// 窗口标题。同上，保留。
-    #[allow(dead_code)]
+    /// 窗口标题（caption）。
     pub caption: String,
     pub pid: i64,
-    /// frameGeometry：含装饰（标题栏/边框）的外框。保留（窗口激活/装饰判定可用）。
+    /// frameGeometry：含装饰（标题栏/边框）的外框。
     #[allow(dead_code)]
     pub frame: (f64, f64, f64, f64),
     /// clientGeometry：客户区（不含装饰）。AT-SPI 的 extents 与之同尺寸。
     pub client: (f64, f64, f64, f64),
-    /// 窗口是否被最小化。最小化时 compositor 不为该窗口渲染任何像素：整屏抓帧再
-    /// 裁剪得到的是它**背后**的桌面/其它窗口，不能当该窗口的截图返回。
+    /// 窗口是否被最小化。
     pub minimized: bool,
+    /// 是否为当前 KWin 活跃窗口（`w.active`）。
+    pub focused: bool,
 }
 
-/// 执行一段 KWin JS 脚本并返回它 `print()` 的输出行。
-///
-/// KWin 脚本的 print 只进 journal（kwin_wayland 的 stdout），因此这里用
-/// `journalctl --user --since` 按时间窗捞取。失败返回空 Vec（调用方按
-/// 「无 KWin」处理，fail-open 到不校正）。
-async fn run_script_collect(script: &str, marker: &str) -> Vec<String> {
-    let dir = std::env::temp_dir();
-    // 唯一文件名：KWin 对同名脚本只加载一次（第二次 start 不会重跑）。
-    let uniq = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let path = dir.join(format!("zcode-cua-script-{uniq}.js"));
-    if std::fs::write(&path, script).is_err() {
-        return Vec::new();
-    }
-    // 起始时间戳（留 2 秒余量，避免 journal 写入延迟）。
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().saturating_sub(3))
-        .unwrap_or(0);
-    let load = std::process::Command::new("gdbus")
-        .args([
-            "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting",
-            "--method", "org.kde.kwin.Scripting.loadScript", &path.to_string_lossy(),
-        ])
-        .output();
-    let id = match load {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .split(|c: char| !c.is_ascii_digit())
-            .find(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u32>().ok()),
-        _ => {
-            let _ = std::fs::remove_file(&path);
-            return Vec::new();
-        }
-    };
-    let started = std::process::Command::new("gdbus")
-        .args([
-            "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting",
-            "--method", "org.kde.kwin.Scripting.start",
-        ])
-        .output();
-    let ok = matches!(started, Ok(ref o) if o.status.success());
-    let mut lines = Vec::new();
-    if ok {
-        // 脚本执行是异步的：start 只代表 KWin 接受执行请求，print 输出要等脚本真正跑完。
-        // 之前固定 sleep 200ms 在负载高时会漏读（表现为「无 KWin」静默降级）。
-        // 改为最多轮询 2 秒，一旦出现 marker 就提前返回。
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // 用 timeout 硬性兜底：journalctl 在 systemd service 的 cgroup 里偶尔会长时间阻塞
-        // （实测曾卡 110s），一旦超时就当作无 KWin，不能让 capture_app / element_at_point
-        // 被拖死。--since 已限定时间窗，-n 再限条数，正常耗时为毫秒级。
-        for attempt in 0..8 {
-            let out = std::process::Command::new("timeout")
-                .args([
-                    "2",
-                    "journalctl",
-                    "--user",
-                    "--since",
-                    &format!("@{since}"),
-                    "--no-pager",
-                    "--output=cat",
-                    "-n",
-                    "500",
-                ])
-                .output();
-            if let Ok(o) = out {
-                for line in String::from_utf8_lossy(&o.stdout).lines() {
-                    if let Some(pos) = line.find(marker) {
-                        lines.push(line[pos + marker.len()..].trim().to_string());
-                    }
-                }
-            }
-            if !lines.is_empty() {
-                break;
-            }
-            if attempt < 7 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
-    if let Some(id) = id {
-        let _ = std::process::Command::new("gdbus")
-            .args([
-                "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting",
-                "--method", "org.kde.kwin.Scripting.unloadScript", &id.to_string(),
-            ])
-            .output();
-    }
-    let _ = std::fs::remove_file(&path);
-    lines
-}
+fn run_script_sync(script: &str, marker: &str) -> Vec<String> {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
 
-/// 读取所有 KWin 顶层普通窗口的真实几何。非 KWin 环境返回空 Vec。
-pub async fn list_window_geometries() -> Vec<WindowGeometry> {
-    // marker 带 nonce：同一脚本会被 capture_app / element_at_point 频繁调用，
-    // 固定 marker 会读到先前调用的窗口列表（尤其窗口已移动/关闭时）。
     let nonce = format!(
         "{}-{}",
         std::process::id(),
@@ -144,7 +42,155 @@ pub async fn list_window_geometries() -> Vec<WindowGeometry> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    let marker = format!("ZCODEGEOM{nonce}|");
+    // 优先放在当前用户私有的 runtime 目录（0700），避免共享 /tmp 中的脚本文件被窥视。
+    let dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let script_path = dir.join(format!("zcode-cua-kwin-{nonce}.js"));
+    let full_script = format!("{script}\nprint(\"{marker}__DONE__\");\n");
+    if std::fs::write(&script_path, &full_script).is_err() {
+        return Vec::new();
+    }
+
+    // 先启动 follow 流（-n 0 只看新日志），避免脚本先执行、follow 后启动导致漏行。
+    let mut follower = match Command::new("journalctl")
+        .args(["--user", "--no-pager", "-n", "0", "-f", "--output=cat"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = std::fs::remove_file(&script_path);
+            return Vec::new();
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Some(out) = follower.stdout.take() {
+        let marker_owned = marker.to_string();
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(out);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if l.contains(&marker_owned) && tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    // 给 follower 25ms 连上 journal socket，避免与脚本执行竞争。
+    std::thread::sleep(Duration::from_millis(25));
+
+    let mut script_id: Option<String> = None;
+    if let Ok(o) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.kde.KWin",
+            "--object-path",
+            "/Scripting",
+            "--method",
+            "org.kde.kwin.Scripting.loadScript",
+            &script_path.to_string_lossy(),
+        ])
+        .output()
+    {
+        if o.status.success() {
+            let out = String::from_utf8_lossy(&o.stdout);
+            script_id = out
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_string());
+        }
+    }
+    if script_id.is_some() {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                "/Scripting",
+                "--method",
+                "org.kde.kwin.Scripting.start",
+            ])
+            .output();
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let mut lines = Vec::new();
+    while script_id.is_some() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(l) => {
+                if let Some(pos) = l.find(marker) {
+                    let payload = l[pos + marker.len()..].trim_end().to_string();
+                    if payload == "__DONE__" {
+                        break;
+                    }
+                    lines.push(payload);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // 统一收尾：所有路径只走这里一次，确保不残留 KWin 脚本、后台 journalctl 子进程或临时文件。
+    if let Some(id) = &script_id {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                "/Scripting",
+                "--method",
+                "org.kde.kwin.Scripting.unloadScript",
+                id,
+            ])
+            .output();
+    }
+    let _ = follower.kill();
+    let _ = follower.wait();
+    let _ = std::fs::remove_file(&script_path);
+    lines
+}
+
+async fn run_script_collect(script: &str, marker: &str) -> Vec<String> {
+    let script = script.to_string();
+    let marker = marker.to_string();
+    tokio::task::spawn_blocking(move || run_script_sync(&script, &marker))
+        .await
+        .unwrap_or_default()
+}
+
+fn new_marker(tag: &str) -> String {
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    format!("ZCODE{tag}{nonce}|")
+}
+
+/// 读取所有 KWin 顶层普通窗口的真实几何。非 KWin 环境返回空 Vec。
+/// 顺序与 `workspace.stackingOrder` 一致（从顶层到底层）。
+pub async fn list_window_geometries() -> Vec<WindowGeometry> {
+    let marker = new_marker("GEOM");
     let script = format!(
         r#"var ws = workspace.stackingOrder;
 for (var i = 0; i < ws.length; i++) {{
@@ -157,20 +203,27 @@ for (var i = 0; i < ws.length; i++) {{
           w.pid + "\u0001" +
           f.x + "," + f.y + "," + f.width + "," + f.height + "\u0001" +
           c.x + "," + c.y + "," + c.width + "," + c.height + "\u0001" +
-          (w.minimized ? "1" : "0"));
+          (w.minimized ? "1" : "0") + "\u0001" + (w.active ? "1" : "0"));
 }}"#
     );
     let lines = run_script_collect(&script, &marker).await;
+    parse_window_geometries(&lines)
+}
+
+pub(crate) fn parse_window_geometries(lines: &[String]) -> Vec<WindowGeometry> {
+    let parse4 = |s: &str| -> Option<(f64, f64, f64, f64)> {
+        let v: Vec<f64> = s
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        (v.len() == 4).then(|| (v[0], v[1], v[2], v[3]))
+    };
     let mut out = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split('\u{1}').collect();
-        if parts.len() != 6 {
+        if parts.len() != 7 {
             continue;
         }
-        let parse4 = |s: &str| -> Option<(f64, f64, f64, f64)> {
-            let v: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            (v.len() == 4).then(|| (v[0], v[1], v[2], v[3]))
-        };
         if let (Some(frame), Some(client)) = (parse4(parts[3]), parse4(parts[4])) {
             out.push(WindowGeometry {
                 resource_class: parts[0].to_string(),
@@ -179,38 +232,43 @@ for (var i = 0; i < ws.length; i++) {{
                 frame,
                 client,
                 minimized: parts[5].trim() == "1",
+                focused: parts[6].trim() == "1",
             });
         }
     }
     out
 }
 
+/// 从已获取的几何列表里找覆盖逻辑坐标 (x, y) 的最上层窗口 pid（列表顺序即顶层到底层）。
+pub(crate) fn top_pid_at(x: f64, y: f64, geoms: &[WindowGeometry]) -> Option<i64> {
+    for g in geoms {
+        if g.minimized {
+            continue;
+        }
+        let (gx, gy, gw, gh) = g.client;
+        if x >= gx && x < gx + gw && y >= gy && y < gy + gh {
+            return Some(g.pid);
+        }
+    }
+    None
+}
+
 /// 激活覆盖逻辑坐标 (x, y) 的 KWin 顶层窗口。返回是否成功激活（None=非 KWin/未找到）。
-///
-/// 尽力而为：任何失败都吞掉（只打日志），调用方继续走注入。
 pub async fn activate_window_at(x: f64, y: f64) -> Option<bool> {
-    // marker 带 nonce：journal 是全局共享的，固定 marker + since 时间窗会捞到上一次
-    // 调用（甚至上一个 helper 进程）的同名输出，导致返回过期结果。
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let marker = format!("ZCODEACT{nonce}|");
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let marker = new_marker("ACT");
+    // 直接以 format! 数值插值生成 JS 数字字面量，不再做 .replace("x >=") 字符串替换（脆弱易漏）。
     let script = format!(
         r#"var target = null;
-// stackingOrder 从最顶层到底层；选覆盖该点的最上层窗口（与视觉一致：
-// 坐标处看到的是什么窗口，就激活什么窗口）。
 var ws = workspace.stackingOrder;
 for (var i = 0; i < ws.length; i++) {{
     var w = ws[i];
     if (!w.normalWindow) continue;
     var g = w.frameGeometry;
     if (!g) continue;
-    if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) {{
+    if ({x} >= g.x && {x} < g.x + g.width && {y} >= g.y && {y} < g.y + g.height) {{
         target = w;
         break;
     }}
@@ -224,12 +282,6 @@ if (!target) {{
     print("{marker}ACTIVATED");
 }}"#
     );
-    // 把坐标注入脚本（数字字面量，避免拼接注入面）。
-    let script = script
-        .replace("x >=", &format!("({x}) >="))
-        .replace("x <", &format!("({x}) <"))
-        .replace("y >=", &format!("({y}) >="))
-        .replace("y <", &format!("({y}) <"));
     let lines = run_script_collect(&script, &marker).await;
     for line in lines {
         let v = line.trim();
@@ -243,23 +295,9 @@ if (!target) {{
     None
 }
 
-/// 按 pid 激活该进程的顶层窗口（`hold_key_to_app` 前确保键盘焦点在目标应用）。
-///
-/// Wayland 没有 pid 定向的键盘注入通道：portal 的 keyboard_keysym 只送 seat 焦点
-/// 窗口。因此「向指定应用按住某个键」在 Linux 的等价实现 = 先把该 pid 的窗口提到
-/// 前台，再注入。若非 KWin 或该 pid 无窗口，返回 None（调用方按不可用处理）。
+/// 按 pid 激活该进程的顶层窗口（键盘/文本定向输入前确保焦点在目标应用）。
 pub async fn activate_window_by_pid(pid: i64) -> Option<bool> {
-    // 关键：marker 必须带随机 nonce。journal 是全局共享的，固定 marker + since 时间窗
-    // 会捞到上一次调用（甚至上一个 helper 进程）的同名输出，导致返回过期结果。
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let marker = format!("ZCODEPID{nonce}|");
+    let marker = new_marker("PID");
     let script = format!(
         r#"var target = null;
 var ws = workspace.stackingOrder;
@@ -279,7 +317,6 @@ if (!target) {{
     print("{marker}ACTIVATED");
 }}"#
     );
-    // 注意：run_script_collect 已把 marker 前缀剥掉（返回的是 marker 之后的内容）。
     let lines = run_script_collect(&script, &marker).await;
     for line in lines {
         let v = line.trim();
@@ -290,25 +327,9 @@ if (!target) {{
     None
 }
 
-/// 临时把指定 pid 的窗口抬到最前并激活，返回「之前是否已经是最前/激活」以便恢复。
-///
-/// 为什么截图需要它：Wayland portal 的 ScreenCast 是**整屏**流，没有按窗口捕获。
-/// 我们靠裁剪 clientGeometry 取窗口区域，但若目标窗口被别的窗口覆盖，那块像素就
-/// 属于遮挡者（实测：kwrite 被 Firefox 盖住时，剪出来的 800x600 是一张白底 + 鼠标，
-/// 因为那块区域是 Firefox 的页面空白区）。截图前必须让目标窗口真的可见。
-///
-/// 恢复：只把 keepAbove 复位；不强行把焦点还给原窗口——用户此刻可能正在别处操作，
-/// 抢焦点比一次截图更打扰。若目标本来就 active，则无需激活。
+/// 临时把指定 pid 的窗口抬到最前并激活，返回是否执行了抬升。
 pub async fn raise_window_for_capture(pid: i64) -> Option<bool> {
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let marker = format!("ZCODERAISE{nonce}|");
+    let marker = new_marker("RAISE");
     let script = format!(
         r#"var ws = workspace.stackingOrder;
 var t = null;
@@ -319,10 +340,9 @@ if (!t) {{
     print("{marker}NOTFOUND");
 }} else {{
     var wasActive = t.active === true;
-    var wasAbove = t.keepAbove === true;
     t.keepAbove = true;
     if (!wasActive) workspace.activeWindow = t;
-    print("{marker}OK|" + (wasActive ? "1" : "0") + "|" + (wasAbove ? "1" : "0"));
+    print("{marker}OK");
 }}"#
     );
     let lines = run_script_collect(&script, &marker).await;
@@ -331,7 +351,7 @@ if (!t) {{
         if v == "NOTFOUND" {
             return Some(false);
         }
-        if v.starts_with("OK|") {
+        if v.starts_with("OK") {
             return Some(true);
         }
     }
@@ -340,15 +360,7 @@ if (!t) {{
 
 /// 截图结束后复位 keepAbove（不动焦点）。
 pub async fn restore_after_capture(pid: i64) {
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let marker = format!("ZCODEREST{nonce}|");
+    let marker = new_marker("REST");
     let script = format!(
         r#"var ws = workspace.stackingOrder;
 for (var i = 0; i < ws.length; i++) {{
@@ -357,4 +369,41 @@ for (var i = 0; i < ws.length; i++) {{
 print("{marker}DONE");"#
     );
     let _ = run_script_collect(&script, &marker).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_geometries_reads_focused_and_minimized() {
+        let lines = vec![
+            "konsole\u{1}term\u{1}123\u{1}10,20,800,600\u{1}10,48,780,560\u{1}0\u{1}1".to_string(),
+            "broken\u{1}line\u{1}only\u{1}three".to_string(),
+            "kate\u{1}doc\u{1}456\u{1}0,0,640,480\u{1}0,30,640,450\u{1}1\u{1}0".to_string(),
+        ];
+        let geoms = parse_window_geometries(&lines);
+        assert_eq!(geoms.len(), 2);
+        assert_eq!(geoms[0].resource_class, "konsole");
+        assert_eq!(geoms[0].caption, "term");
+        assert!(geoms[0].focused);
+        assert!(!geoms[0].minimized);
+        assert_eq!(geoms[1].client, (0.0, 30.0, 640.0, 450.0));
+        assert!(geoms[1].minimized);
+        assert!(!geoms[1].focused);
+    }
+
+    #[test]
+    fn top_pid_at_picks_topmost_non_minimized_window() {
+        let lines = vec![
+            "top\u{1}T\u{1}11\u{1}0,0,500,500\u{1}0,0,500,500\u{1}0\u{1}1".to_string(),
+            "mid\u{1}M\u{1}22\u{1}0,0,800,800\u{1}0,0,800,800\u{1}0\u{1}0".to_string(),
+            "min\u{1}m\u{1}33\u{1}0,0,900,900\u{1}0,0,900,900\u{1}1\u{1}0".to_string(),
+        ];
+        let geoms = parse_window_geometries(&lines);
+        // 点在 (100,100) 同时被三个窗口覆盖：最小化窗口被排除，取最顶层的 pid=11。
+        assert_eq!(top_pid_at(100.0, 100.0, &geoms), Some(11));
+        assert_eq!(top_pid_at(700.0, 700.0, &geoms), Some(22));
+        assert_eq!(top_pid_at(2000.0, 2000.0, &geoms), None);
+    }
 }

@@ -1016,3 +1016,76 @@ structuredContent.state_id=s-5  has_image=true
 
 截图内容人工核对为 Firefox 窗口真实画面（25364 个唯一色，非空白/非壁纸）。
 连续 5 次抓帧耗时 0.84–1.5 秒，`/tmp` 无残留 `zcode-cua-frame-*` 文件。
+
+## 23. 闭源 node-repl-host wire 契约对齐与安全加固（2026-12-30 规格）
+
+### 23.1 背景与根因证据
+
+2026-12-30 只读审计对照生产 `node-repl-host`（`0.7.2` 缓存与 deb 内置 `server.js` 方法集完全一致）发现：
+- 客户端键盘/文本工具实际经 `deps.broker.call` 发送的 wire 方法是 `press_key`、`press_key_to_app`、`type_text`、
+  `type_text_to_app`，而 Rust helper 原实现只有 `key` 与 `type`/`paste`（已实测返回 `method not implemented`），
+  导致按键与打字工具 100% 失败。
+- 客户端 `PermissionBrokerClient` 的 `isValidErrorEnvelope` 要求 `ok:false` 时 `error` 为对象且含非空 `message` 或 `code`
+  （`details` 若存在必须为非 null 对象）；helper 多处返回字符串 `error`，被客户端判为 `invalid_envelope` 而丢失真实原因。
+- `restore_token` 原存在 tmpfs `/tmp/zcode-cua-portal-<uid>.token`（默认 0644），重启即丢且同机可读；`permission_status`
+  只看内存 `state.is_some()`，helper 重启即误报 denied。
+
+### 23.2 wire 方法契约
+
+| wire 方法 | 参数 | 语义 |
+|---|---|---|
+| `press_key`（兼容别名 `key`） | `{text, strategy?}` | 解析组合键（`ctrl+a`、`return`、单修饰键等），按下→松开，失败保底抬起本次已按下键 |
+| `press_key_to_app` | `{text, app_ref{pid|name|bundle_id}, strategy?}` | 先按 `app_ref` 解析 pid 并用 KWin 前置目标窗口（失败 `action_unavailable` + `action_sent:false`），再注入组合键 |
+| `type_text`（兼容别名 `type`） | `{text}` | 空串返回 `action_sent:false` no-op；纯 ASCII 用 keysym 序列；含非 ASCII 走剪贴板粘贴以支持中文/Unicode |
+| `type_text_to_app` | `{text, app_ref{...}}` | 先前置目标窗口（同 `press_key_to_app`），再按 `type_text` 语义输入；非 ASCII 输入不得静默丢字 |
+| `paste` | `{text}` | 按官方语义执行剪贴板粘贴：保存当前剪贴板文本 → 写入目标文本 → 发 `Ctrl+V` → 延时后还原旧剪贴板 |
+
+键名解析兼容 X11 keysym 常见名称（大小写不敏感）：`return`/`enter`、`esc`/`escape`、`tab`、`space`、`backspace`、
+`delete`/`del`、`insert`、`home`/`end`/`pageup`/`pagedown`/`up`/`down`/`left`/`right`、`f1`–`f24`、标点键名（`comma`、
+`period`、`slash`、`minus`、`equal`、`plus` 等）以及单字符；末尾 `+`（如 `"+"` 或 `"ctrl++"`）表示 `+` 键本身。
+
+### 23.3 错误信封与响应不变量
+
+- 所有 `ok:false` 响应必须在出口处经 `normalize_wire_response` 规范化：`error` 一律为
+  `{"message": <非空字符串>, "code": <非空字符串>, "details": {"action_sent": false}}`（若原始 `error` 已含合法
+  `details` 则保留其中字段并补 `action_sent`）。任何 `details.action_sent == true` 仅允许在动作已发出后的取消/部分失败场景出现。
+- `permission_status` 授权判定：`granted` = helper 内存已有活会话 **或** 存在可用 restore_token **或** PermissionStore
+  `kde-authorized` 表中 `com.zcode.cua-linux-helper` 为 `yes`（mega-authorization 免弹窗有效）。`needs_grant` 与 `!granted` 一致。
+
+### 23.4 restore_token 持久化与所有权
+
+- 新路径：`$HOME/.zcode/v2/cua/portal-restore-token`，权限 `0600`，目录权限 `0700`，原子写入。
+- 读取顺序：先读新路径；不存在时读取旧 `/tmp/zcode-cua-portal-<uid>.token`，成功则迁移到新路径并尽力删除旧文件。
+- `reset_access` 清除新旧 token 文件、调用 portal `session.close()` 关闭底层 D-Bus 会话并清空内存状态。
+
+### 23.5 输入与 worker 安全不变量
+
+1. **保底释放**：`Click`（含组合修饰键）、`Keyseq`、`Drag`、`HoldKey` 在任意中途 D-Bus 失败时必须尽力抬起本次按下的
+   所有修饰键与鼠标按键后再返回错误，绝不把 Ctrl/Alt/Shift/Super/鼠标左键卡在按下状态。
+2. **断连丢弃**：portal worker 的每个 `Cmd` 在入队执行前与 `ensure`（可能等待授权）完成后、真正注入动作前检查
+   `oneshot::Sender::is_closed()`；调用方已超时或断开时直接丢弃命令，绝不执行迟到的键鼠副作用。
+3. **`hold_key` 按 `session_key` 隔离**：每个 hold 有独立取消标志，`cancel_input_holds` 传入 `session_key` 时只取消
+   该会话的 hold；未传 `session_key` 时取消全部（兼容全量清理语义）。
+4. **`click` 参数处理**：支持 `modifiers`（字符串或数组）、`expected_pid`（前置后校验 KWin 活跃窗口 pid，不一致且可确认时
+   在发出点击前返回 `action_unavailable` + `action_sent:false`）；`strategy` 为 `auto`/`a11y` 时先做 AT-SPI 元素命中与
+   `Press`（a11y 路径需满足 `expected_pid` 约束），`event` 或带 `modifiers` 时走原始指针注入；`auto` 下 a11y 失败回落坐标点击。
+
+### 23.6 窗口枚举与 KWin 性能
+
+- `WindowGeometry` 增加真实 `focused`（来自 KWin `w.active`）。`list_windows` 在 KWin 可用时以 KWin 普通窗口为主干
+  （含真实标题、pid、`onscreen = !minimized`、`focused`、`main`），AT-SPI 补充 `app_name`；非 KWin 回退原 AT-SPI 路径并
+  修正 `onscreen`（排除屏幕外隐藏假窗口）。`list_applications` 优先汇总 KWin 窗口所属应用与真实 `active` 状态。
+- KWin 脚本结果读取改用单个 `journalctl --user --no-pager -n 0 -f` follow 流 + 结束标记（`__DONE__`）实时返回，
+  去掉最多 8 次 `journalctl` 子进程轮询，保证临时脚本 `unloadScript` 与 follow 子进程在任何路径都被清理。
+
+### 23.7 连接层与测试验收
+
+- `authenticate` 校验 `clientApiVersion > 3` 返回 `version_mismatch` 并关闭连接；除 `ping`/`broker_info` 外的业务方法
+  要求本连接已认证（未认证返回 `not_authorized` 并关闭连接，兼容官方 broker 行为与 TS 未认证 `ping` 探活）。
+- 并发连接上限 64（超出立即关闭），连接空闲读超时 120s（不影响正在执行的 `dispatch`，hold 最长 30s 与授权最长 120s 仍正常）。
+- 验收：
+  1. Rust 纯函数单测覆盖键名/chord 解析、`+` 边界、错误信封规范化、Unicode 输入分流、token 路径与参数解析。
+  2. 契约集成测试启动独立临时 socket 的真实 Rust helper 进程，按 `PermissionBrokerClient` 线协议验证全部客户端 wire
+     方法名可用或返回合法错误信封、字符串错误零出现、未认证与版本超限拒绝、token 路径与权限。
+  3. 生产平滑替换 helper 二进制（仅重启 helper 进程，socket 路径不变，agent 因 per-call 连接自动重连，不重启生产 server）；
+     从 pi 当前会话用隔离临时测试窗口完成读树、截图、点击、`press_key` 与 `type_text`（含中文）的端到端验证。

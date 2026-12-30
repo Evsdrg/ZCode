@@ -43,6 +43,7 @@
     "test:selfhost:product-version": "node --import tsx --test scripts/test/selfhost-agent-product-version.mjs",
     "test:selfhost:ssh-provisioning": "node --import tsx --test scripts/test/selfhost-ssh-provisioning.mjs",
     "test:selfhost:ssh-attachment": "node --import tsx --test scripts/test/selfhost-ssh-attachment.mjs",
+    "test:selfhost:linux-cua-contract": "cargo build --manifest-path packages/zcode-cua/linux-helper/Cargo.toml --release --offline && node scripts/test/selfhost-linux-cua-contract.mjs",
     "test:selfhost:known-debt": "ZCODE_SELFHOST_KNOWN_DEBT=1 vitest run --config vitest.selfhost.config.ts --project selfhost-known-debt",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
     "publish:check": "node scripts/publication/check.mjs",

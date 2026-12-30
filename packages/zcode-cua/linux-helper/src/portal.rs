@@ -1,19 +1,24 @@
-// xdg-desktop-portal RemoteDesktop 后端：坐标/全局输入注入。
+// xdg-desktop-portal RemoteDesktop + ScreenCast 后端：坐标/全局输入注入与抓屏。
 //
 // 与 a11y（AT-SPI，元素级动作，零授权）互补：本模块负责「按屏幕坐标点击 / 滚动 /
-// 全局键盘 / 文本输入」——这些必须经 portal 的 RemoteDesktop 会话注入，首次需要用户
-// 在 portal 弹窗里授权一次（restore_token 可持久化，后续免弹）。
+// 键盘 / 文本输入 / 截图」。首次需要一次授权（restore_token 持久化 + KDE mega-auth 免弹）。
 //
-// 线程模型：portal 会话绑定在创建它的 tokio runtime 上（zbus reactor），不能跨 runtime
-// await。因此起一个专用线程持有自己的多线程 runtime，用 mpsc 命令串行驱动所有 portal
-// 操作；各连接线程通过 oneshot 等待结果。这样与每连接一个 current-thread runtime 的
-// 读树逻辑完全隔离，portal 不可用也不影响 a11y 功能。
-//
-// 当前只做 RemoteDesktop（键盘 + 指针）；抓屏（ScreenCast/PipeWire）留待后续。
-// 无 screencast 时 absolute 指针用 stream=0（KDE 实现下即整屏坐标空间）。
+// 线程模型：portal 会话绑定在创建它的 tokio runtime 上，因此起一个专用线程持有自己的
+// 多线程 runtime，用 mpsc 命令串行驱动所有 portal 操作；各连接线程通过 oneshot 等待结果。
+// 安全不变量：
+//   1) 每个命令执行前以及 ensure（可能等待授权）完成后，都检查 oneshot 接收端是否已关闭，
+//      调用方超时/断开后绝不执行迟到的键鼠动作；
+//   2) 键盘/鼠标按键序列中途失败时保底抬起本次已按下的键/按钮，绝不残留修饰键卡键；
+//   3) hold_key 按 session_key 隔离取消标志，互不干扰。
 
+use std::collections::HashMap;
+use std::fs::DirBuilder;
+use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::sync::OnceLock;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::screencast::{
@@ -27,17 +32,15 @@ pub const BTN_LEFT: i32 = 0x110;
 pub const BTN_RIGHT: i32 = 0x111;
 pub const BTN_MIDDLE: i32 = 0x112;
 
+const CTRL_L_KEYSYM: i32 = 0xFFE3;
+const V_KEYSYM: i32 = 0x0076;
+
 pub(crate) struct PortalSession {
     desktop: RemoteDesktop,
     session: ashpd::desktop::Session<RemoteDesktop>,
-    /// ScreenCast 流的 portal id（NotifyPointerMotionAbsolute 的 stream 参数）。
-    /// 没有它时 absolute motion 会被 portal 拒为 "Invalid position"。
     stream_id: Option<u32>,
-    /// ScreenCast 的 PipeWire fd（用于抓帧）。保留在会话里以维持流存活。
+    /// ScreenCast 的 PipeWire fd（用于抓帧），保留在会话里以维持流存活。
     pipewire_fd: Option<std::os::fd::OwnedFd>,
-    /// ScreenCast 流的逻辑尺寸（portal 上报的 size，单位=逻辑像素）。
-    /// 抓帧 raster 尺寸 = 逻辑尺寸 × 桌面缩放比（本机 1.25），故截图坐标
-    /// 需除以 (raster/logical) 才能用于注入。
     logical_size: Option<(f64, f64)>,
 }
 
@@ -48,82 +51,196 @@ enum Cmd {
         y: f64,
         button: i32,
         clicks: u32,
+        modifiers: Vec<i32>,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    /// 只移动指针（绝对坐标），不发任何 button。
     Move {
         x: f64,
         y: f64,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    /// 离散滚动（滚轮步进语义）：axis + steps。
     ScrollDiscrete {
         axis: Axis,
         steps: i32,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    /// keysym 序列：每个 (keysym, pressed)。
     Keyseq {
         events: Vec<(i32, bool)>,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    /// 拖拽：按下 → 分步移动 → 抬起。modifiers 为需要全程按住的 keysym。
+    ClipboardPaste {
+        text: String,
+        resp: oneshot::Sender<Result<(), String>>,
+    },
     Drag {
         start: (f64, f64),
         end: (f64, f64),
         modifiers: Vec<i32>,
         resp: oneshot::Sender<Result<(), String>>,
     },
-    /// 按下指定 keysym 并保持 duration_ms，然后释放。可被 CancelHold 打断。
     HoldKey {
         keysym: i32,
         duration_ms: u64,
+        session_key: String,
         resp: oneshot::Sender<Result<(), String>>,
     },
     Status(oneshot::Sender<bool>),
-    /// 查询会话的屏幕逻辑尺寸（建会话以取得）。
     ScreenInfo(oneshot::Sender<Result<(f64, f64), String>>),
-    /// 抓一帧屏幕（PNG 字节）。
     Capture(oneshot::Sender<Result<Vec<u8>, String>>),
     Reset(oneshot::Sender<()>),
 }
 
-static TX: OnceLock<mpsc::UnboundedSender<Cmd>> = OnceLock::new();
-
-/// 每次抓帧取多少个缓冲区后 EOS。KWin ScreenCast 建立后的前几帧是空白，
-/// 取多帧用最后一帧才能拿到稳定内容；15 帧在 30fps 下约 0.5 秒。
-const FRAME_BURST: u32 = 15;
-
-/// 当前是否有 hold_key 正在进行（用于 cancel_input_holds 的跨连接查询）。
-static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 取消标志：cancel_input_holds 在另一条连接上置位，hold 循环每 50ms 检查。
-static HOLD_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn token_path() -> String {
-    let uid = libc_getuid();
-    format!("/tmp/zcode-cua-portal-{}.token", uid)
+impl Cmd {
+    /// 调用方（客户端连接或 TS 包装层）是否已断开/超时。
+    fn resp_closed(&self) -> bool {
+        match self {
+            Cmd::Ensure(r) => r.is_closed(),
+            Cmd::Status(r) => r.is_closed(),
+            Cmd::ScreenInfo(r) => r.is_closed(),
+            Cmd::Capture(r) => r.is_closed(),
+            Cmd::Reset(r) => r.is_closed(),
+            Cmd::Click { resp, .. } => resp.is_closed(),
+            Cmd::Move { resp, .. } => resp.is_closed(),
+            Cmd::ScrollDiscrete { resp, .. } => resp.is_closed(),
+            Cmd::Keyseq { resp, .. } => resp.is_closed(),
+            Cmd::ClipboardPaste { resp, .. } => resp.is_closed(),
+            Cmd::Drag { resp, .. } => resp.is_closed(),
+            Cmd::HoldKey { resp, .. } => resp.is_closed(),
+        }
+    }
 }
 
-// 避免引入 libc 依赖，直接用 std 拿 uid 的简单实现。
-fn libc_getuid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
+static TX: OnceLock<mpsc::UnboundedSender<Cmd>> = OnceLock::new();
+
+/// 每次抓帧取多少个缓冲区后 EOS（前若干帧可能空白，15 帧约 0.5 秒）。
+const FRAME_BURST: u32 = 15;
+
+/// hold 注册表：key 为 session_key，value 为每个在跑 hold 的取消标志列表。
+/// 替代旧的全局 HOLDING/HOLD_CANCEL 布尔，避免跨会话误取消。
+static HOLD_REGISTRY: OnceLock<Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>> = OnceLock::new();
+
+fn hold_registry() -> &'static Mutex<HashMap<String, Vec<Arc<AtomicBool>>>> {
+    HOLD_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_hold(session_key: &str) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut map = hold_registry().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(session_key.to_string())
+        .or_default()
+        .push(Arc::clone(&flag));
+    flag
+}
+
+fn unregister_hold(session_key: &str, flag: &Arc<AtomicBool>) {
+    let mut map = hold_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = map.get_mut(session_key) {
+        list.retain(|f| !Arc::ptr_eq(f, flag));
+        if list.is_empty() {
+            map.remove(session_key);
+        }
+    }
+}
+
+fn request_cancel_holds(session_key: Option<&str>) -> bool {
+    let mut map = hold_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    for (key, list) in map.iter_mut() {
+        if let Some(sk) = session_key.filter(|s| !s.trim().is_empty()) {
+            if key != sk {
+                continue;
+            }
+        }
+        for flag in list.iter() {
+            flag.store(true, Ordering::SeqCst);
+            any = true;
+        }
+    }
+    any
+}
+
+fn uid_num() -> u32 {
     std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.uid()
+        })
         .unwrap_or(0)
 }
 
-fn load_token() -> Option<String> {
-    std::fs::read_to_string(token_path())
+/// 新 token 路径：用户私有配置目录（持久磁盘，非 tmpfs）。
+fn token_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| format!("/home/user{}", uid_num()));
+    PathBuf::from(home)
+        .join(".zcode")
+        .join("v2")
+        .join("cua")
+        .join("portal-restore-token")
+}
+
+/// 旧 token 路径（tmpfs /tmp，仅用于一次性读取迁移）。
+fn legacy_token_path() -> PathBuf {
+    PathBuf::from(format!("/tmp/zcode-cua-portal-{}.token", uid_num()))
+}
+
+fn save_token(token: &str) -> Result<(), String> {
+    let path = token_path();
+    save_token_to(&path, token)
+}
+
+fn save_token_to(path: &std::path::Path, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create token dir {}: {e}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    // 先写同目录临时文件（创建即 0600），再 rename 原子替换，避免 0644 窗口与半截内容。
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("open token tmp {}: {e}", tmp.display()))?;
+    f.write_all(token.as_bytes())
+        .map_err(|e| format!("write token: {e}"))?;
+    f.sync_all().ok();
+    drop(f);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename token: {e}"))?;
+    Ok(())
+}
+
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-fn save_token(token: &str) {
-    let _ = std::fs::write(token_path(), token);
+fn load_token() -> Option<String> {
+    if let Some(t) = read_token_file(&token_path()) {
+        return Some(t);
+    }
+    // 迁移旧 /tmp 中的 token：写入 0600 新位置后尽力删除旧文件。
+    if let Some(t) = read_token_file(&legacy_token_path()) {
+        if save_token(&t).is_ok() {
+            let _ = std::fs::remove_file(legacy_token_path());
+        }
+        return Some(t);
+    }
+    None
 }
 
-/// 启动 portal 管理线程（幂等）。返回命令发送端。
+fn clear_tokens() {
+    let _ = std::fs::remove_file(token_path());
+    let _ = std::fs::remove_file(legacy_token_path());
+}
+
 fn ensure_worker() -> &'static mpsc::UnboundedSender<Cmd> {
     TX.get_or_init(|| {
         let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
@@ -142,6 +259,10 @@ fn ensure_worker() -> &'static mpsc::UnboundedSender<Cmd> {
             rt.block_on(async move {
                 let mut state: Option<PortalSession> = None;
                 while let Some(cmd) = rx.recv().await {
+                    // 入口第一道闸门：调用方已断开/超时的命令直接丢弃。
+                    if cmd.resp_closed() {
+                        continue;
+                    }
                     handle(cmd, &mut state).await;
                 }
             });
@@ -151,8 +272,6 @@ fn ensure_worker() -> &'static mpsc::UnboundedSender<Cmd> {
 }
 
 async fn build_session() -> Result<PortalSession, String> {
-    // 先注册 host 应用身份：非沙箱程序必须向 portal 声明自己的 app_id，否则授权无法
-    // 归属到具体应用（也无法用 restore_token 持久化）。
     eprintln!("[portal] build_session: register_host_app({APP_ID})");
     register_app_identity().await?;
     eprintln!("[portal] build_session: RemoteDesktop::new");
@@ -176,12 +295,7 @@ async fn build_session() -> Result<PortalSession, String> {
         .map_err(|e| format!("select_devices: {e}"))?
         .response()
         .map_err(|e| format!("select_devices response: {e}"))?;
-    // ScreenCast：与 RemoteDesktop 同一 session。绝对坐标注入必须引用一个 ScreenCast 流，
-    // 否则 portal 拒为 "Invalid position"。这里选整个显示器（Monitor）。
     eprintln!("[portal] build_session: select_sources (Monitor)");
-    // 与 RemoteDesktop 复用同一 D-Bus 连接：KDE 的 portal-kde 实现里，RemoteDesktop 会话
-    // 内建的 ScreenCast 流状态挂在该连接上；用独立连接（ashpd 示例的写法，适用于 GNOME）
-    // 会让 KDE 侧不返回 streams。
     let screencast = Screencast::with_connection(desktop.connection().clone())
         .await
         .map_err(|e| format!("Screencast::with_connection: {e}"))?;
@@ -197,40 +311,52 @@ async fn build_session() -> Result<PortalSession, String> {
         .map_err(|e| format!("select_sources: {e}"))?
         .response()
         .map_err(|e| format!("select_sources response: {e}"))?;
-    eprintln!("[portal] build_session: start (会弹系统授权窗，等待用户确认)");
-    let selected = desktop
-        .start(&session, None, Default::default())
-        .await
-        .map_err(|e| format!("start: {e}"))?
-        .response()
-        .map_err(|e| format!("start response: {e}"))?;
+    eprintln!("[portal] build_session: start");
+    // 等待上限 100s（小于 TS requestAccess 的 120s 上限），避免无人处理时永久阻塞 worker；
+    // 超时后尽力关闭会话让 portal 弹窗回收。
+    let started = tokio::time::timeout(
+        std::time::Duration::from_secs(100),
+        desktop.start(&session, None, Default::default()),
+    )
+    .await;
+    let started_handle = match started {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            let _ = session.close().await;
+            return Err(format!("start: {e}"));
+        }
+        Err(_) => {
+            let _ = session.close().await;
+            return Err("start timeout waiting for portal authorization (100s)".to_string());
+        }
+    };
+    let selected = match started_handle.response() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(format!("start response: {e}"));
+        }
+    };
     eprintln!("[portal] build_session: ok, devices={:?}", selected.devices());
-    // KDE 的 portal-kde 用 PipeWire node id 作为 absolute motion 的 stream 参数
-    // （portal stream id 在 KDE 实现里是 None）。优先取 pipe_wire_node_id。
     let stream_id = selected.streams().first().map(|s| {
         s.id()
             .and_then(|id| id.parse::<u32>().ok())
             .unwrap_or_else(|| s.pipe_wire_node_id())
     });
-    eprintln!("[portal] build_session: streams={:?}", selected.streams());
-    eprintln!("[portal] build_session: stream_id={:?}", stream_id);
+    eprintln!("[portal] build_session: stream_id={stream_id:?}");
     let logical_size = selected
         .streams()
         .first()
         .and_then(|s| s.size())
         .map(|(w, h)| (w as f64, h as f64));
     if let Some(t) = selected.restore_token() {
-        save_token(t);
+        save_token(t).ok();
     }
-    // 抓帧用的 PipeWire fd（ScreenCast 的 OpenPipeWireRemote）。
     let pipewire_fd = match screencast
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
     {
-        Ok(fd) => {
-            eprintln!("[portal] build_session: pipewire fd acquired");
-            Some(fd)
-        }
+        Ok(fd) => Some(fd),
         Err(e) => {
             eprintln!("[portal] build_session: open_pipe_wire_remote failed: {e}");
             None
@@ -245,11 +371,6 @@ async fn build_session() -> Result<PortalSession, String> {
     })
 }
 
-/// 确保有可用会话：没有则建一个。
-///
-/// 用户授权过一次后，portal 凭 app_id 记住授权（KDE 实测：注册 app_id 后再次请求不再
-/// 弹窗），所以这里自动建会话不会打扰用户；从未授权时 build_session 会因用户未确认而
-/// 失败，调用方据此返回 needs_grant。
 async fn ensure(state: &mut Option<PortalSession>) -> Result<(), String> {
     if state.is_some() {
         return Ok(());
@@ -259,7 +380,233 @@ async fn ensure(state: &mut Option<PortalSession>) -> Result<(), String> {
     Ok(())
 }
 
+/// 保底抬起一批已按下的 keysym（逆序，忽略单步错误尽力释放）。
+async fn release_keysyms(desktop: &RemoteDesktop, session: &ashpd::desktop::Session<RemoteDesktop>, keys: &[i32]) {
+    for ks in keys.iter().rev() {
+        let _ = desktop
+            .notify_keyboard_keysym(session, *ks, KeyState::Released, Default::default())
+            .await;
+    }
+}
+
+async fn release_buttons(desktop: &RemoteDesktop, session: &ashpd::desktop::Session<RemoteDesktop>, buttons: &[i32]) {
+    for b in buttons.iter().rev() {
+        let _ = desktop
+            .notify_pointer_button(session, *b, KeyState::Released, Default::default())
+            .await;
+    }
+}
+
+/// 带保底释放的 keysym 序列执行器。纯函数 `apply_key_event` 负责维护按下栈（便于单测）。
+fn apply_key_event(held: &mut Vec<i32>, keysym: i32, pressed: bool) {
+    if pressed {
+        held.push(keysym);
+    } else if let Some(pos) = held.iter().rposition(|k| *k == keysym) {
+        held.remove(pos);
+    }
+}
+
+async fn run_keyseq(
+    s: &PortalSession,
+    events: &[(i32, bool)],
+) -> Result<(), String> {
+    let mut held: Vec<i32> = Vec::new();
+    for (keysym, pressed) in events {
+        let ks = if *pressed { KeyState::Pressed } else { KeyState::Released };
+        let r = s
+            .desktop
+            .notify_keyboard_keysym(&s.session, *keysym, ks, Default::default())
+            .await;
+        match r {
+            Ok(_) => apply_key_event(&mut held, *keysym, *pressed),
+            Err(e) => {
+                // 失败时把包含当前键在内的所有仍按下键全部抬起，杜绝修饰键卡死。
+                apply_key_event(&mut held, *keysym, true);
+                release_keysyms(&s.desktop, &s.session, &held).await;
+                return Err(format!("keysym {keysym}: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn do_click(
+    s: &PortalSession,
+    x: f64,
+    y: f64,
+    button: i32,
+    clicks: u32,
+    modifiers: &[i32],
+) -> Result<(), String> {
+    let stream = s
+        .stream_id
+        .ok_or_else(|| "no ScreenCast stream id; absolute pointer motion unavailable".to_string())?;
+    let mut mods_held: Vec<i32> = Vec::new();
+    for ks in modifiers {
+        match s
+            .desktop
+            .notify_keyboard_keysym(&s.session, *ks, KeyState::Pressed, Default::default())
+            .await
+        {
+            Ok(_) => mods_held.push(*ks),
+            Err(e) => {
+                release_keysyms(&s.desktop, &s.session, &mods_held).await;
+                return Err(format!("click modifier down {ks}: {e}"));
+            }
+        }
+    }
+    let r = async {
+        s.desktop
+            .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
+            .await
+            .map_err(|e| format!("motion_absolute: {e}"))?;
+        for _ in 0..clicks.max(1) {
+            s.desktop
+                .notify_pointer_button(&s.session, button, KeyState::Pressed, Default::default())
+                .await
+                .map_err(|e| format!("button down: {e}"))?;
+            let up = s
+                .desktop
+                .notify_pointer_button(&s.session, button, KeyState::Released, Default::default())
+                .await;
+            if let Err(e) = up {
+                // 抬起失败时立即重试一次抬起，防止左键卡死拖拽桌面。
+                let _ = s
+                    .desktop
+                    .notify_pointer_button(&s.session, button, KeyState::Released, Default::default())
+                    .await;
+                return Err(format!("button up: {e}"));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    release_keysyms(&s.desktop, &s.session, &mods_held).await;
+    r
+}
+
+async fn run_drag(
+    s: &PortalSession,
+    start: (f64, f64),
+    end: (f64, f64),
+    modifiers: &[i32],
+) -> Result<(), String> {
+    let stream = s
+        .stream_id
+        .ok_or_else(|| "no ScreenCast stream id; absolute pointer motion unavailable".to_string())?;
+    let mut held: Vec<i32> = Vec::new();
+    let mut btn_down = false;
+    let body = async {
+        for ks in modifiers {
+            s.desktop
+                .notify_keyboard_keysym(&s.session, *ks, KeyState::Pressed, Default::default())
+                .await
+                .map_err(|e| format!("modifier down {ks}: {e}"))?;
+            held.push(*ks);
+        }
+        s.desktop
+            .notify_pointer_motion_absolute(&s.session, stream, start.0, start.1, Default::default())
+            .await
+            .map_err(|e| format!("drag move start: {e}"))?;
+        s.desktop
+            .notify_pointer_button(&s.session, BTN_LEFT, KeyState::Pressed, Default::default())
+            .await
+            .map_err(|e| format!("drag button down: {e}"))?;
+        btn_down = true;
+        const STEPS: u32 = 12;
+        for i in 1..=STEPS {
+            let t = i as f64 / STEPS as f64;
+            let x = start.0 + (end.0 - start.0) * t;
+            let y = start.1 + (end.1 - start.1) * t;
+            s.desktop
+                .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
+                .await
+                .map_err(|e| format!("drag move step {i}: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+        s.desktop
+            .notify_pointer_button(&s.session, BTN_LEFT, KeyState::Released, Default::default())
+            .await
+            .map_err(|e| format!("drag button up: {e}"))?;
+        btn_down = false;
+        release_keysyms(&s.desktop, &s.session, &held).await;
+        held.clear();
+        Ok(())
+    };
+    let r = body.await;
+    if r.is_err() {
+        if btn_down {
+            release_buttons(&s.desktop, &s.session, &[BTN_LEFT]).await;
+        }
+        release_keysyms(&s.desktop, &s.session, &held).await;
+    }
+    r
+}
+
+/// Klipper 剪贴板读写（经 atspi 已携带的 zbus 直接走 D-Bus，无需外部 wl-copy 命令）。
+async fn klipper_proxy(conn: &atspi::zbus::Connection) -> Result<atspi::zbus::Proxy<'_>, String> {
+    atspi::zbus::Proxy::new(
+        conn,
+        "org.kde.klipper",
+        "/klipper",
+        "org.kde.klipper.klipper",
+    )
+    .await
+    .map_err(|e| format!("klipper proxy: {e}"))
+}
+
+async fn read_clipboard_text() -> Option<String> {
+    let conn = atspi::zbus::Connection::session().await.ok()?;
+    let proxy = klipper_proxy(&conn).await.ok()?;
+    let s: String = proxy.call("getClipboardContents", &()).await.ok()?;
+    Some(s)
+}
+
+async fn write_clipboard_text(text: &str) -> Result<(), String> {
+    let conn = atspi::zbus::Connection::session()
+        .await
+        .map_err(|e| format!("session dbus connect: {e}"))?;
+    let proxy = klipper_proxy(&conn).await?;
+    let _: () = proxy
+        .call("setClipboardContents", &(text.to_string(),))
+        .await
+        .map_err(|e| format!("klipper setClipboardContents: {e}"))?;
+    Ok(())
+}
+
+/// 剪贴板粘贴（在 portal worker 内串行执行）：保存旧文本 → 写目标文本 → Ctrl+V → 延时还原。
+/// 写剪贴板失败发生在 Ctrl+V 之前，直接返回错误且未发送任何按键。
+async fn clipboard_paste_inner(s: &PortalSession, text: &str) -> Result<(), String> {
+    let old_clip = read_clipboard_text().await;
+    write_clipboard_text(text).await?;
+    let ev = [
+        (CTRL_L_KEYSYM, true),
+        (V_KEYSYM, true),
+        (V_KEYSYM, false),
+        (CTRL_L_KEYSYM, false),
+    ];
+    let r = run_keyseq(s, &ev).await;
+    // 给目标应用留出读取剪贴板数据的时间后再恢复，避免目标读到的是恢复后的内容。
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    if let Some(prev) = old_clip {
+        if let Err(e) = write_clipboard_text(&prev).await {
+            eprintln!("[portal] restore clipboard failed: {e}");
+        }
+    } else {
+        let _ = write_clipboard_text("").await;
+    }
+    r
+}
+
+/// 判定一段文本是否可用纯 ASCII keysym 序列输入。
+pub(crate) fn is_ascii_key_sequence(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, '\n' | '\r' | '\t' | ' '..='~'))
+}
+
 async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
+    // 入口已统一检查 resp_closed；对需要 ensure 的命令，在 ensure 完成后、发动作前再查一次，
+    // 防止「等待授权期间客户端超时，授权完成后才执行迟到点击/按键」。
     match cmd {
         Cmd::Ensure(resp) => {
             if state.is_some() {
@@ -295,12 +642,18 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
+            if resp.is_closed() {
+                return;
+            }
             let r = capture_frame(state);
             let _ = resp.send(r);
         }
         Cmd::Reset(resp) => {
-            *state = None;
-            let _ = std::fs::remove_file(token_path());
+            // 显式关闭底层 D-Bus portal 会话，释放旧 RemoteDesktop/ScreenCast 与 PipeWire fd。
+            if let Some(s) = state.take() {
+                let _ = s.session.close().await;
+            }
+            clear_tokens();
             let _ = resp.send(());
         }
         Cmd::Click {
@@ -308,76 +661,84 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
             y,
             button,
             clicks,
+            modifiers,
             resp,
         } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
-            let s = match state.as_mut() {
-                Some(s) => s,
-                None => {
-                    let _ = resp.send(Err("needs_grant".into()));
-                    return;
-                }
-            };
-            let r = async {
-                let stream = s.stream_id.ok_or_else(|| {
-                    "no ScreenCast stream id; absolute pointer motion unavailable".to_string()
-                })?;
-                s.desktop
-                    .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
-                    .await
-                    .map_err(|e| format!("motion_absolute: {e}"))?;
-                for _ in 0..clicks.max(1) {
-                    s.desktop
-                        .notify_pointer_button(&s.session, button, KeyState::Pressed, Default::default())
-                        .await
-                        .map_err(|e| format!("button down: {e}"))?;
-                    s.desktop
-                        .notify_pointer_button(&s.session, button, KeyState::Released, Default::default())
-                        .await
-                        .map_err(|e| format!("button up: {e}"))?;
-                }
-                Ok::<(), String>(())
+            if resp.is_closed() {
+                return;
             }
-            .await;
-            let _ = resp.send(r);
+            if let Some(s) = state.as_ref() {
+                let r = do_click(s, x, y, button, clicks, &modifiers).await;
+                let _ = resp.send(r);
+            }
         }
         Cmd::Move { x, y, resp } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
-            let s = state.as_ref().unwrap();
-            let r = match s.stream_id {
-                Some(stream) => s
-                    .desktop
-                    .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
-                    .await
-                    .map_err(|e| format!("motion_absolute: {e}")),
-                None => Err("no ScreenCast stream id".to_string()),
-            };
-            let _ = resp.send(r);
+            if resp.is_closed() {
+                return;
+            }
+            if let Some(s) = state.as_ref() {
+                let r = match s.stream_id {
+                    Some(stream) => s
+                        .desktop
+                        .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
+                        .await
+                        .map_err(|e| format!("motion_absolute: {e}")),
+                    None => Err("no ScreenCast stream id".to_string()),
+                };
+                let _ = resp.send(r);
+            }
         }
-        Cmd::ScrollDiscrete {
-            axis,
-            steps,
-            resp,
-        } => {
-            let s = match state.as_mut() {
-                Some(s) => s,
-                None => {
-                    let _ = resp.send(Err("needs_grant".into()));
-                    return;
-                }
-            };
-            let r = s
-                .desktop
-                .notify_pointer_axis_discrete(&s.session, axis, steps, Default::default())
-                .await
-                .map_err(|e| format!("axis_discrete: {e}"));
-            let _ = resp.send(r);
+        Cmd::ScrollDiscrete { axis, steps, resp } => {
+            // 修复：原先未调用 ensure，在未先点击/按键过的会话里滚动直接报 needs_grant。
+            if let Err(e) = ensure(state).await {
+                let _ = resp.send(Err(format!("needs_grant: {e}")));
+                return;
+            }
+            if resp.is_closed() {
+                return;
+            }
+            if let Some(s) = state.as_ref() {
+                let r = s
+                    .desktop
+                    .notify_pointer_axis_discrete(&s.session, axis, steps, Default::default())
+                    .await
+                    .map_err(|e| format!("axis_discrete: {e}"));
+                let _ = resp.send(r);
+            }
+        }
+        Cmd::Keyseq { events, resp } => {
+            if let Err(e) = ensure(state).await {
+                let _ = resp.send(Err(format!("needs_grant: {e}")));
+                return;
+            }
+            if resp.is_closed() {
+                return;
+            }
+            if let Some(s) = state.as_ref() {
+                let r = run_keyseq(s, &events).await;
+                let _ = resp.send(r);
+            }
+        }
+        Cmd::ClipboardPaste { text, resp } => {
+            if let Err(e) = ensure(state).await {
+                let _ = resp.send(Err(format!("needs_grant: {e}")));
+                return;
+            }
+            if resp.is_closed() {
+                return;
+            }
+            if let Some(s) = state.as_ref() {
+                let r = clipboard_paste_inner(s, &text).await;
+                let _ = resp.send(r);
+            }
         }
         Cmd::Drag {
             start,
@@ -389,88 +750,44 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
-            let s = match state.as_mut() {
-                Some(s) => s,
-                None => {
-                    let _ = resp.send(Err("needs_grant".into()));
-                    return;
-                }
-            };
-            let r = async {
-                let stream = s.stream_id.ok_or_else(|| {
-                    "no ScreenCast stream id; absolute pointer motion unavailable".to_string()
-                })?;
-                // 修饰键按下（全程保持）
-                for ks in &modifiers {
-                    s.desktop
-                        .notify_keyboard_keysym(&s.session, *ks, KeyState::Pressed, Default::default())
-                        .await
-                        .map_err(|e| format!("modifier down {ks}: {e}"))?;
-                }
-                // 移到起点 → 按下左键
-                s.desktop
-                    .notify_pointer_motion_absolute(&s.session, stream, start.0, start.1, Default::default())
-                    .await
-                    .map_err(|e| format!("drag move start: {e}"))?;
-                s.desktop
-                    .notify_pointer_button(&s.session, BTN_LEFT, KeyState::Pressed, Default::default())
-                    .await
-                    .map_err(|e| format!("drag button down: {e}"))?;
-                // 分步移动：真实拖拽需要中间 motion，直接跳到终点很多应用不认。
-                const STEPS: u32 = 12;
-                for i in 1..=STEPS {
-                    let t = i as f64 / STEPS as f64;
-                    let x = start.0 + (end.0 - start.0) * t;
-                    let y = start.1 + (end.1 - start.1) * t;
-                    s.desktop
-                        .notify_pointer_motion_absolute(&s.session, stream, x, y, Default::default())
-                        .await
-                        .map_err(|e| format!("drag move step {i}: {e}"))?;
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                }
-                s.desktop
-                    .notify_pointer_button(&s.session, BTN_LEFT, KeyState::Released, Default::default())
-                    .await
-                    .map_err(|e| format!("drag button up: {e}"))?;
-                // 释放修饰键（倒序）
-                for ks in modifiers.iter().rev() {
-                    s.desktop
-                        .notify_keyboard_keysym(&s.session, *ks, KeyState::Released, Default::default())
-                        .await
-                        .map_err(|e| format!("modifier up {ks}: {e}"))?;
-                }
-                Ok::<(), String>(())
+            if resp.is_closed() {
+                return;
             }
-            .await;
-            let _ = resp.send(r);
+            if let Some(s) = state.as_ref() {
+                let r = run_drag(s, start, end, &modifiers).await;
+                let _ = resp.send(r);
+            }
         }
         Cmd::HoldKey {
             keysym,
             duration_ms,
+            session_key,
             resp,
         } => {
             if let Err(e) = ensure(state).await {
                 let _ = resp.send(Err(format!("needs_grant: {e}")));
                 return;
             }
-            let s = match state.as_mut() {
+            if resp.is_closed() {
+                return;
+            }
+            let s = match state.as_ref() {
                 Some(s) => s,
                 None => {
                     let _ = resp.send(Err("needs_grant".into()));
                     return;
                 }
             };
+            let flag = register_hold(&session_key);
             let r = async {
                 s.desktop
                     .notify_keyboard_keysym(&s.session, keysym, KeyState::Pressed, Default::default())
                     .await
                     .map_err(|e| format!("hold down {keysym}: {e}"))?;
-                HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
-                // 分片等待，每 50ms 检查取消标志（cancel_input_holds 跨连接写入）。
                 let mut left = duration_ms;
                 let mut cancelled = false;
                 while left > 0 {
-                    if HOLD_CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if flag.load(Ordering::SeqCst) || resp.is_closed() {
                         cancelled = true;
                         break;
                     }
@@ -478,43 +795,30 @@ async fn handle(cmd: Cmd, state: &mut Option<PortalSession>) {
                     tokio::time::sleep(std::time::Duration::from_millis(step)).await;
                     left -= step;
                 }
-                HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
-                s.desktop
+                // 无论如何都先确保按键抬起；抬起失败重试一次。
+                let up1 = s
+                    .desktop
                     .notify_keyboard_keysym(&s.session, keysym, KeyState::Released, Default::default())
-                    .await
-                    .map_err(|e| format!("hold up {keysym}: {e}"))?;
+                    .await;
+                if up1.is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let _ = s
+                        .desktop
+                        .notify_keyboard_keysym(&s.session, keysym, KeyState::Released, Default::default())
+                        .await;
+                }
                 if cancelled {
-                    Err("cancelled".to_string())
+                    if resp.is_closed() {
+                        Err("client_disconnected".to_string())
+                    } else {
+                        Err("cancelled".to_string())
+                    }
                 } else {
-                    Ok(())
+                    up1.map_err(|e| format!("hold up {keysym}: {e}")).map(|_| ())
                 }
             }
             .await;
-            let _ = resp.send(r);
-        }
-        Cmd::Keyseq { events, resp } => {
-            if let Err(e) = ensure(state).await {
-                let _ = resp.send(Err(format!("needs_grant: {e}")));
-                return;
-            }
-            let s = match state.as_mut() {
-                Some(s) => s,
-                None => {
-                    let _ = resp.send(Err("needs_grant".into()));
-                    return;
-                }
-            };
-            let r = async {
-                for (keysym, pressed) in events {
-                    let ks = if pressed { KeyState::Pressed } else { KeyState::Released };
-                    s.desktop
-                        .notify_keyboard_keysym(&s.session, keysym, ks, Default::default())
-                        .await
-                        .map_err(|e| format!("keysym {keysym}: {e}"))?;
-                }
-                Ok::<(), String>(())
-            }
-            .await;
+            unregister_hold(&session_key, &flag);
             let _ = resp.send(r);
         }
     }
@@ -527,62 +831,116 @@ async fn send_cmd<T>(make: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Result<T, 
     orx.await.map_err(|_| "portal worker dropped".to_string())
 }
 
-/// 确保 portal 会话已建立（首次会触发一次授权弹窗；之后靠 restore_token 免弹）。
 pub async fn ensure_session() -> Result<(), String> {
     send_cmd(|otx| Cmd::Ensure(otx)).await?
 }
 
-/// 当前是否已有活会话（即用户已授权过）。
 pub async fn has_session() -> bool {
     send_cmd(|otx| Cmd::Status(otx)).await.unwrap_or(false)
 }
 
-/// 撤销授权并清掉 restore_token。
+/// 非交互判断是否已具备 portal 授权（或可通过持久凭据免弹窗建立）：
+/// 内存活会话 || 持久 restore_token || PermissionStore kde-authorized=yes（mega-auth）。
+pub async fn has_granted_access() -> bool {
+    if has_session().await {
+        return true;
+    }
+    if load_token().is_some() {
+        return true;
+    }
+    has_mega_authorization().await
+}
+
+async fn has_mega_authorization() -> bool {
+    let Ok(conn) = atspi::zbus::Connection::session().await else {
+        return false;
+    };
+    let Ok(proxy) = atspi::zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.impl.portal.PermissionStore",
+        "/org/freedesktop/impl/portal/PermissionStore",
+        "org.freedesktop.impl.portal.PermissionStore",
+    )
+    .await
+    else {
+        return false;
+    };
+    let res: Result<Vec<String>, _> = proxy
+        .call(
+            "GetPermission",
+            &("kde-authorized", "remote-desktop", APP_ID),
+        )
+        .await;
+    match res {
+        Ok(perms) => perms.iter().any(|p| p == "yes"),
+        Err(_) => false,
+    }
+}
+
 pub async fn reset_session() {
     let _ = send_cmd(|otx| Cmd::Reset(otx)).await;
 }
 
-pub async fn click(x: f64, y: f64, button: i32, clicks: u32) -> Result<(), String> {
+pub async fn click(
+    x: f64,
+    y: f64,
+    button: i32,
+    clicks: u32,
+    modifiers: Vec<i32>,
+) -> Result<(), String> {
     send_cmd(|resp| Cmd::Click {
         x,
         y,
         button,
         clicks,
+        modifiers,
         resp,
     })
     .await?
 }
 
-/// 只移动指针到绝对坐标（逻辑坐标空间）。
 pub async fn move_pointer(x: f64, y: f64) -> Result<(), String> {
     send_cmd(|resp| Cmd::Move { x, y, resp }).await?
 }
 
-/// 离散滚动（滚轮步进）。axis: 0=Horizontal 1=Vertical（portal Axis 枚举）。
 pub async fn scroll_discrete(axis_is_horizontal: bool, steps: i32) -> Result<(), String> {
-    let axis = if axis_is_horizontal {
-        Axis::Horizontal
-    } else {
-        Axis::Vertical
-    };
-    send_cmd(|resp| Cmd::ScrollDiscrete {
-        axis,
-        steps,
-        resp,
-    })
-    .await?
+    let axis = if axis_is_horizontal { Axis::Horizontal } else { Axis::Vertical };
+    send_cmd(|resp| Cmd::ScrollDiscrete { axis, steps, resp }).await?
 }
 
 pub async fn key_events(events: Vec<(i32, bool)>) -> Result<(), String> {
     send_cmd(|resp| Cmd::Keyseq { events, resp }).await?
 }
 
-/// 拖拽：start→end，modifiers 为全程按住的 keysym 列表。
-pub async fn drag(
-    start: (f64, f64),
-    end: (f64, f64),
-    modifiers: Vec<i32>,
-) -> Result<(), String> {
+/// 文本输入：纯 ASCII 走快速 keysym 序列；含中文等非 ASCII 自动走剪贴板粘贴（绝不静默丢字）。
+pub async fn type_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if is_ascii_key_sequence(text) {
+        let events = text_to_key_events(text);
+        return key_events(events).await;
+    }
+    send_cmd(|resp| Cmd::ClipboardPaste {
+        text: text.to_string(),
+        resp,
+    })
+    .await?
+}
+
+/// 原生粘贴语义：始终走「保存剪贴板 → 写入 → Ctrl+V → 还原」，支持 Unicode/中文。
+pub async fn paste(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    send_cmd(|resp| Cmd::ClipboardPaste {
+        text: text.to_string(),
+        resp,
+    })
+    .await?
+}
+
+pub async fn drag(start: (f64, f64), end: (f64, f64), modifiers: Vec<i32>) -> Result<(), String> {
     send_cmd(|resp| Cmd::Drag {
         start,
         end,
@@ -592,38 +950,29 @@ pub async fn drag(
     .await?
 }
 
-/// 按住单个 keysym duration_ms 后释放；可被 `cancel_hold()` 打断。
-pub async fn hold_key(keysym: i32, duration_ms: u64) -> Result<(), String> {
+pub async fn hold_key(keysym: i32, duration_ms: u64, session_key: &str) -> Result<(), String> {
     send_cmd(|resp| Cmd::HoldKey {
         keysym,
         duration_ms,
+        session_key: session_key.to_string(),
         resp,
     })
     .await?
 }
 
-/// 取消进行中的 hold（由另一条 broker 连接调用 `cancel_input_holds`）。
-/// 返回是否真有 hold 在进行。
-pub fn cancel_hold() -> bool {
-    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
-        HOLD_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
+/// 取消进行中的 hold：给定非空 session_key 时只取消该会话的 hold，否则取消全部。
+pub fn cancel_hold(session_key: Option<&str>) -> bool {
+    request_cancel_holds(session_key)
 }
 
-/// 抓一帧屏幕（PNG 字节）。
 pub async fn capture_png() -> Result<Vec<u8>, String> {
     send_cmd(|resp| Cmd::Capture(resp)).await?
 }
 
-/// 屏幕逻辑尺寸（逻辑像素）。抓帧 raster 尺寸除以它 = 缩放比。
 pub async fn screen_logical_size() -> Result<(f64, f64), String> {
     send_cmd(|resp| Cmd::ScreenInfo(resp)).await?
 }
 
-/// 把普通文本转成 keysym 事件序列（仅支持可映射到 keysym 的字符，ASCII 为主）。
 pub fn text_to_key_events(text: &str) -> Vec<(i32, bool)> {
     let mut ev = Vec::new();
     for ch in text.chars() {
@@ -635,90 +984,116 @@ pub fn text_to_key_events(text: &str) -> Vec<(i32, bool)> {
     ev
 }
 
-/// 单字符 → X keysym。ASCII 可打印字符的 keysym 等于其码点；常见控制字符单列。
 pub fn char_to_keysym(ch: char) -> Option<i32> {
     match ch {
-        '\n' | '\r' => Some(0xFF0D), // Return
+        '\n' | '\r' => Some(0xFF0D),
         '\t' => Some(0xFF09),
         '\u{1b}' => Some(0xFF1B),
         ' '..='~' => Some(ch as i32),
-        _ => None, // 非 ASCII（中文等）需输入法，暂不支持
+        _ => None,
     }
 }
 
-/// 命名键 → keysym（供 key(text="return"/"escape"/... ) 与组合键使用）。
 pub fn named_key_keysym(name: &str) -> Option<i32> {
     let n = name.trim().to_lowercase();
-    Some(match n.as_str() {
-        "return" | "enter" => 0xFF0D,
-        "tab" => 0xFF09,
-        "escape" | "esc" => 0xFF1B,
-        "space" => 0x0020,
-        "backspace" => 0xFF08,
-        "delete" | "del" => 0xFFFF,
-        "up" => 0xFF52,
-        "down" => 0xFF54,
-        "left" => 0xFF51,
-        "right" => 0xFF53,
-        "home" => 0xFF50,
-        "end" => 0xFF57,
-        "pageup" => 0xFF55,
-        "pagedown" => 0xFF56,
-        "f1" => 0xFFBE,
-        "f2" => 0xFFBF,
-        "f3" => 0xFFC0,
-        "f4" => 0xFFC1,
-        "f5" => 0xFFC2,
-        "f6" => 0xFFC3,
-        "f7" => 0xFFC4,
-        "f8" => 0xFFC5,
-        "f9" => 0xFFC6,
-        "f10" => 0xFFC7,
-        "f11" => 0xFFC8,
-        "f12" => 0xFFC9,
-        _ => {
-            // 单字符回退
-            let mut it = n.chars();
-            let c = it.next()?;
-            if it.next().is_none() {
-                return char_to_keysym(c);
-            }
-            return None;
+    if let Some(num) = n.strip_prefix('f').and_then(|s| s.parse::<u32>().ok()) {
+        if (1..=24).contains(&num) {
+            return Some(0xFFBE + (num as i32 - 1));
         }
-    })
+    }
+    // 常见标点符号的 X11 keysym 命名（模型常输出这些名字）。
+    match n.as_str() {
+        "return" | "enter" | "kp_enter" => return Some(0xFF0D),
+        "tab" | "isotab" => return Some(0xFF09),
+        "escape" | "esc" => return Some(0xFF1B),
+        "space" => return Some(0x0020),
+        "backspace" | "bksp" => return Some(0xFF08),
+        "delete" | "del" => return Some(0xFFFF),
+        "insert" | "ins" => return Some(0xFF63),
+        "up" => return Some(0xFF52),
+        "down" => return Some(0xFF54),
+        "left" => return Some(0xFF51),
+        "right" => return Some(0xFF53),
+        "home" => return Some(0xFF50),
+        "end" => return Some(0xFF57),
+        "pageup" | "prior" => return Some(0xFF55),
+        "pagedown" | "next" => return Some(0xFF56),
+        "caps_lock" | "capslock" => return Some(0xFFE5),
+        "numlock" | "num_lock" => return Some(0xFF7F),
+        "printscreen" | "print" => return Some(0xFF61),
+        "menu" | "contextmenu" => return Some(0xFF67),
+        "pause" => return Some(0xFF13),
+        "scrolllock" | "scroll_lock" => return Some(0xFF14),
+        "comma" => return Some(0x002C),
+        "period" | "dot" => return Some(0x002E),
+        "slash" => return Some(0x002F),
+        "backslash" => return Some(0x005C),
+        "minus" | "dash" => return Some(0x002D),
+        "equal" | "equals" => return Some(0x003D),
+        "plus" => return Some(0x002B),
+        "semicolon" => return Some(0x003B),
+        "colon" => return Some(0x003A),
+        "apostrophe" | "quote" => return Some(0x0027),
+        "quotedbl" | "dquote" => return Some(0x0022),
+        "less" => return Some(0x003C),
+        "greater" => return Some(0x003E),
+        "question" => return Some(0x003F),
+        "exclam" => return Some(0x0021),
+        "at" => return Some(0x0040),
+        "numbersign" | "hash" => return Some(0x0023),
+        "dollar" => return Some(0x0024),
+        "percent" => return Some(0x0025),
+        "caret" => return Some(0x005E),
+        "ampersand" => return Some(0x0026),
+        "asterisk" | "star" => return Some(0x002A),
+        "parenleft" => return Some(0x0028),
+        "parenright" => return Some(0x0029),
+        "bracketleft" => return Some(0x005B),
+        "bracketright" => return Some(0x005D),
+        "braceleft" => return Some(0x007B),
+        "braceright" => return Some(0x007D),
+        "bar" | "pipe" => return Some(0x007C),
+        "grave" | "graveaccent" => return Some(0x0060),
+        "tilde" => return Some(0x007E),
+        "underscore" => return Some(0x005F),
+        _ => {}
+    }
+    let mut it = n.chars();
+    let c = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    char_to_keysym(c)
 }
 
-/// 修饰键 keysym。
 pub fn modifier_keysym(name: &str) -> Option<i32> {
     Some(match name.trim().to_lowercase().as_str() {
-        "ctrl" | "control" => 0xFFE3, // Control_L
-        "shift" => 0xFFE1,            // Shift_L
-        "alt" => 0xFFE9,              // Alt_L
-        "super" | "meta" | "win" | "cmd" => 0xFFEB, // Super_L
+        "ctrl" | "control" | "ctrl_l" | "control_l" => 0xFFE3,
+        "ctrl_r" | "control_r" => 0xFFE4,
+        "shift" | "shift_l" => 0xFFE1,
+        "shift_r" => 0xFFE2,
+        "alt" | "alt_l" => 0xFFE9,
+        "alt_r" | "altgr" => 0xFE03,
+        "super" | "meta" | "win" | "windows" | "cmd" | "command" | "super_l" => 0xFFEB,
+        "super_r" | "meta_r" => 0xFFEC,
         _ => return None,
     })
 }
 
-/// portal 用的应用 ID。portal 靠它记录授权归属（非沙箱程序必须显式注册）。
-/// 命名遵循 portal 规范：至少含一个点、长度 ≤ 255。
 pub const APP_ID: &str = "com.zcode.cua-linux-helper";
 
-/// .desktop 文件路径（portal 校验 app_id 时会检查它存在）。
 fn desktop_file_path() -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     format!("{home}/.local/share/applications/{APP_ID}.desktop")
 }
 
-/// 幂等写入 .desktop（缺失才写）。portal 的 Register 要求 app_id 对应的 desktop 文件存在，
-/// 否则注册会失败或授权对话框无法显示应用名/图标。
 fn ensure_desktop_entry() -> Result<(), String> {
     let path = desktop_file_path();
     if std::path::Path::new(&path).exists() {
         return Ok(());
     }
     if let Some(parent) = std::path::Path::new(&path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let content = format!(
         "[Desktop Entry]\nType=Application\nName=ZCode Computer Use Helper\nComment=ZCode Computer Use permission broker helper\nExec=/usr/local/bin/cua-linux-helper\nIcon=applications-system\nTerminal=false\nNoDisplay=true\nCategories=Utility;\n"
@@ -853,5 +1228,76 @@ pub fn capture_frame(state: &Option<PortalSession>) -> Result<Vec<u8>, String> {
             };
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_plan_detection() {
+        assert!(is_ascii_key_sequence("hello\nWorld! 123\t"));
+        assert!(!is_ascii_key_sequence("hello世界"));
+        assert!(!is_ascii_key_sequence("中文"));
+        assert!(!is_ascii_key_sequence("emoji 🚀"));
+    }
+
+    #[test]
+    fn key_release_stack_tracks_pressed_and_released() {
+        let mut held = Vec::new();
+        apply_key_event(&mut held, 0xFFE3, true); // ctrl down
+        assert_eq!(held, vec![0xFFE3]);
+        apply_key_event(&mut held, 0x61, true); // a down
+        assert_eq!(held, vec![0xFFE3, 0x61]);
+        // a down 失败但还没进 Ok 分支时调用方会按当前键也 push，再统一 release：
+        apply_key_event(&mut held, 0x61, false); // a released successfully
+        assert_eq!(held, vec![0xFFE3]);
+        // 模拟释放栈逆序：剩余只有 ctrl 需要抬起
+        assert_eq!(held.last().copied(), Some(0xFFE3));
+    }
+
+    #[test]
+    fn named_keys_and_modifiers_cover_common_x11_names() {
+        assert_eq!(named_key_keysym("comma"), Some(0x2C));
+        assert_eq!(named_key_keysym("Period"), Some(0x2E));
+        assert_eq!(named_key_keysym("minus"), Some(0x2D));
+        assert_eq!(named_key_keysym("plus"), Some(0x2B));
+        assert_eq!(named_key_keysym("F20"), Some(0xFFBE + 19));
+        assert_eq!(modifier_keysym("control_l"), Some(0xFFE3));
+        assert_eq!(modifier_keysym("altgr"), Some(0xFE03));
+        assert_eq!(modifier_keysym("cmd"), Some(0xFFEB));
+    }
+
+    #[test]
+    fn token_written_with_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("zc-cua-token-test-{}", std::process::id()));
+        let p = dir.join("nested").join("token");
+        save_token_to(&p, "tok-abc\n").unwrap();
+        let read = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(read, "tok-abc\n");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dmode = std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hold_cancel_is_isolated_per_session_key() {
+        let _guard = hold_registry().lock().unwrap();
+        // 本测试直接调用底层函数前注意锁不可重入，改为验证公开 cancel_hold 在空 registry 下返回 false。
+        drop(_guard);
+        assert!(!cancel_hold(Some("nonexistent-session-key-xyz")));
+        let f1 = register_hold("sess-A");
+        let f2 = register_hold("sess-B");
+        assert!(cancel_hold(Some("sess-A")));
+        assert!(f1.load(Ordering::SeqCst));
+        assert!(!f2.load(Ordering::SeqCst));
+        assert!(!cancel_hold(Some("sess-A-nonexistent")));
+        assert!(cancel_hold(None));
+        assert!(f2.load(Ordering::SeqCst));
+        unregister_hold("sess-A", &f1);
+        unregister_hold("sess-B", &f2);
     }
 }

@@ -2299,7 +2299,10 @@ export function createLocalServices(options: {
           accessibility: linuxReport.accessibility,
           accessibilityProbeOk: linuxReport.accessibility === "granted",
           screenRecording: linuxReport.screen_recording,
-          screenCaptureProbeOk: false,
+          // 修复原因：原先硬编码 false，导致 portal 已授权时 UI 的就绪指示仍恒为不可用。
+          // Linux helper 的 permission_status 现在已综合内存会话、持久 restore_token 与 mega-auth
+          // 给出真实的 screen_recording 状态，此处同步映射到 screenCaptureProbeOk。
+          screenCaptureProbeOk: linuxReport.screen_recording === "granted",
         };
       }
       if (process.platform !== "darwin" && process.platform !== "win32") {
