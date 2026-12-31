@@ -46,6 +46,7 @@
     "test:selfhost:linux-cua-contract": "cargo build --manifest-path packages/zcode-cua/linux-helper/Cargo.toml --release --offline && node scripts/test/selfhost-linux-cua-contract.mjs",
     "test:selfhost:pi-cua-bridge": "node scripts/test/selfhost-pi-cua-bridge.mjs",
     "test:selfhost:cua-mcp": "node scripts/test/selfhost-cua-mcp-server.mjs",
+    "test:selfhost:cua-pi-pkg": "node scripts/test/selfhost-cua-pi-package.mjs",
     "test:selfhost:known-debt": "ZCODE_SELFHOST_KNOWN_DEBT=1 vitest run --config vitest.selfhost.config.ts --project selfhost-known-debt",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
     "publish:check": "node scripts/publication/check.mjs",

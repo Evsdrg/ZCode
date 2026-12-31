@@ -1289,3 +1289,56 @@ structuredContent.state_id=s-5  has_image=true
 ```
 可选在 `settings.json` 设 `"codemode": { "mode": "only" }` 让模型只通过 codemode 编排工具；手机/多会话并行时
 物理输入抢占对全部客户端一视同仁生效。测试命令：`pnpm test:selfhost:cua-mcp`。
+
+## 27. pi 原生插件（pi-package）接入方案与 MCP 对比实测（2026-12-31）
+
+### 27.1 插件包位置与机制
+
+插件包位于 `scripts/cua/pi-package/`（标准 pi-package 目录，与 `pi-pdf-rag` 同构）：
+- `package.json`：`"pi": { "extensions": ["./extensions/cua.ts"], "skills": ["./skills"] }`，宿主包 `typebox` / `@earendil-works/pi-coding-agent` 以 `peerDependencies: "*"` 声明（严禁在包内放置 `node_modules` 物理副本）。
+- `extensions/cua.ts`：在 pi 主进程内直接 `import` 官方 `createComputerUseRuntime`（懒加载单例），不另起 MCP 子进程；
+  注册 7 个工具 `cua__list_apps / cua__get_app_state / cua__left_click / cua__type_text / cua__press_key / cua__act_batch / cua__ink`：
+  - 均设 `exposure: "codemode"`、`namespace: { name: "cua", ... }`、`executionMode: "sequential"`、`outputSchema`；
+  - `outputSchema` 使 codemode 脚本直接拿到 `structuredContent` 对象本体（`s.elements`、`s.image`），失败时同样返回 `{ ok:false, ... }` 而不向脚本抛异常；
+  - 工具结果 `image` 字段是 `{type:'image', data, mimeType}`，脚本调 `image(s.image)` 即可展示截图；
+  - `preflightStep` 在扩展异步工厂内提前 `await import` 绑定，确保任何工具在 `getRuntime()` 之前调用都有安全门；
+  - `session_start` 自动激活内置 `codemode` 工具（可用 `CUA_PI_NO_AUTO_ACTIVATE_CODEMODE=1` 关闭）；`session_shutdown` 自动 `dispose()`。
+- `skills/cua/SKILL.md`：提供桌面任务编排规则（多步合并进同一脚本、脚本内 `.find()` 选元素、`image(s.image)` 展示截图、`act_batch` 字段规范与 `user_takeover` 处理）。
+- 另注册 `/cua-status` 命令检查 helper 连通性。
+
+### 27.2 pi 原生扩展与 MCP 接入的关键机制差异（源码核实）
+
+1. **codemode 激活规则**：内置 `codemode` 工具默认 `defaultActive: false`（`extensions/codemode/index.ts` 注释明确）。只有**内置 MCP 扩展**会因 `autoEnableCodemode`（默认 true）在存在 `exposure: "codemode"` 的 MCP 工具时自动激活 `codemode`；**普通扩展注册的 `exposure: "codemode"` 工具不会自动激活 `codemode`**。原生扩展必须在 `session_start` 调 `pi.setActiveTools` 激活，或要求用户配 `"defaultTools": ["+codemode"]`。（实测遗漏时模型报告「当前会话未暴露 codemode 主工具」并退回 `bash`。）
+2. **inlineBudget 默认 0**：`codemode.inlineBudget` 默认 `0`，此时 `<codemode>` 提示区只列命名空间一行摘要（如 `- cua: ...`），模型须先写一轮脚本 `return await api(...)` 查签名。
+   - 配置 `"codemode": { "inlineBudget": 1500 }` 后，插件包 7 个工具的内联 TS 签名（含 `outputSchema` 返回类型，约 1.4k tokens）可全部内联进提示词，模型无需先跑 `api()` 即可写脚本。
+   - MCP 工具的返回类型经 pi 包装为 `{ content, structuredContent, isError }`，7 个工具的内联声明约需 `inlineBudget: 4000` 才放得下。实测 `inlineBudget: 2500` 放不下时内联签名被整体挤掉，模型在未先查 `api()` 的情况下转向了 `bash`/`write` 绕路，务必注意预算与签名体积匹配。
+   - 工具 `promptGuidelines` 会拼进该工具的 codemode 声明：同一段长指引不要挂在全部 7 个工具上（会重复 7 遍），仅挂在 `get_app_state` / `act_batch` 入口工具即可。
+3. **Codemode 脚本收到的返回值**（`extensions/codemode/execute.ts` `toScriptValue`）：
+   - 工具声明了 `outputSchema` 且结果有 `structuredContent` 时：脚本收到 `structuredContent`（**即使 `isError: true` 也照常返回而不抛异常**）。
+   - 对 pi 的 MCP 包装工具：`structuredContent` 就是 MCP 返回的 `{ content, structuredContent, isError }` 整个 CallToolResult 外壳，脚本需再取 `r.structuredContent.elements` 或 filter `r.content`；若 MCP server 未提供 `structuredContent`（如无输出参数的工具），MCP 工具在脚本侧会退化收到文本内容。插件原生工具则可始终保证结构化对象返回。
+
+### 27.3 同任务 A/B 实测数据（`kimi-k3.2-flash`，单次样本）
+
+任务：在指定 KWrite 窗口文件末尾新起一行输入指定英文 token、Ctrl+S 保存、截图确认并展示截图。两边均 `codemode.mode: "only"` 且内联签名开启：
+
+| 方案 | 内联预算 | 模型顶层调用 | 模型轮次 | 提示词处理总量（input+cacheRead） | 端到端耗时 | 结果 |
+|---|---|---|---|---|---|---|
+| 原生插件包 | `inlineBudget: 1500` | **1 次 `codemode`**（0 次 `api()`） | 2 | **9.26k tokens** | **12.5s** | 一次脚本内完成 6 步，磁盘精确命中 |
+| CUA MCP server | `inlineBudget: 4000` | 2 次 `codemode`（含 1 次 `api()`） | 3 | 12.68k tokens | 15.2s | 一次脚本内完成 6 步，磁盘精确命中 |
+
+结论：
+- **在 pi 内部长期使用，原生插件包略更合适**：无 MCP 子进程（省一个常驻 Node 进程及 stdio IPC 序列化），脚本拿到干净的 `structuredContent` 对象且错误不抛异常，自带 Skill 与 `/cua-status` 命令；配合 `inlineBudget: 1500` 能达到「单脚本、2 轮模型完成整段 GUI 任务」的最优形态。
+- **MCP 版本同样保留价值**：跨客户端通用（任意 MCP 客户端均可连）、有 pi 原生 `/mcp` 管理与自动激活 `codemode`、子进程故障隔离。两者底层共用同一个 Rust CUA helper socket，可同时安装互不冲突。
+
+### 27.4 安装方式（按需启用，默认不改用户全局配置）
+
+在 `~/.pi/agent/settings.json` 的 `packages` 数组中加入插件包绝对路径（与 `pi-pdf-rag` 一致），并按需开启内联签名：
+```json
+{
+  "packages": ["/opt/helloworld/zcode/scripts/cua/pi-package"],
+  "codemode": { "inlineBudget": 1500 }
+}
+```
+也可执行 `pi install /opt/helloworld/zcode/scripts/cua/pi-package` 写入 `packages`。安装后新开的 pi 会话（或执行 `/reload`）即可在 codemode 中使用 `cua` 命名空间工具与 `cua` 技能；MCP 方式（第 26.4 节）继续独立可用。
+
+测试命令：`pnpm test:selfhost:cua-pi-pkg`（离线契约测试，不触碰桌面）。

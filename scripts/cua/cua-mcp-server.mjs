@@ -151,7 +151,7 @@ const TOOLS = [
   },
   {
     name: "get_app_state",
-    description: "观察目标应用：content 文本为可读元素树，structuredContent.elements 为结构化数组 [{index, role, title, value, bounds, enabled, editable, pressable, focused}]（codemode 脚本推荐直接用它做 JS filter/find）。本 server 会话常驻，后续 left_click 的元素索引基于最近一次观察。",
+    description: "观察目标应用：返回可读元素树与 structuredContent.elements 结构化数组（[{index, role, title, value, bounds, enabled, editable, pressable, focused}]，脚本推荐直接 filter/find）。本 server 会话常驻，后续 left_click 的元素索引基于最近一次观察。编排建议：把一次任务的多步动作写在同一个 codemode 脚本里连续执行后再 return 摘要。",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,7 +201,7 @@ const TOOLS = [
   },
   {
     name: "act_batch",
-    description: "一次性在本机连续执行 1~16 个动作步骤（click/press_key/type_text/scroll/wait）。可选 app_ref 会先激活目标窗口到前台，再顺序执行（适合快速确定的操作串）。中途用户物理键鼠接管会立即停止并如实报告已执行步数。",
+    description: "一次性在本机连续执行 1~16 个动作步骤（click/press_key/type_text/scroll/wait）。可选 app_ref 会先激活目标窗口到前台，再顺序执行（适合快速确定的操作串）。中途用户物理键鼠接管会立即停止并如实报告已执行步数。编排建议：把一次任务的多步动作尽量合并进一次调用或同一个脚本。",
     inputSchema: {
       type: "object",
       properties: {

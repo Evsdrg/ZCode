@@ -1,0 +1,16 @@
+{
+  "name": "pi-cua-local",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "本机 Linux CUA（pi 原生扩展 + codemode 工具命名空间 + 操作技能）",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/cua.ts"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
