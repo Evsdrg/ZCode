@@ -1341,4 +1341,4 @@ structuredContent.state_id=s-5  has_image=true
 ```
 也可执行 `pi install /opt/helloworld/zcode/scripts/cua/pi-package` 写入 `packages`。安装后新开的 pi 会话（或执行 `/reload`）即可在 codemode 中使用 `cua` 命名空间工具与 `cua` 技能；MCP 方式（第 26.4 节）继续独立可用。
 
-测试命令：`pnpm test:selfhost:cua-pi-pkg`（离线契约测试，不触碰桌面）。
+测试命令：聚合入口 `pnpm test:selfhost:cua`（依次运行 `pi-cua` 安全门测试、MCP server 协议测试、`pi-package` 离线契约测试与 Rust helper 线协议契约测试）；其中离线、不触碰桌面的子集可单独用 `pnpm test:selfhost:cua-pi-pkg` / `pnpm test:selfhost:cua-mcp` 运行。CUA 独立 `.mjs` 断言脚本与 SSH 专项一致，经 `package.json` 的 `test:selfhost:*` 运行，不放进 Vitest 用的 `scripts/selfhost-test-files.json`。

@@ -103,7 +103,8 @@
     "test:engineering": "vitest run --project engineering",
     "test:engineering:affected": "node scripts/run-affected-engineering-tests.mjs",
     "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs",
-    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs"
+    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs",
+    "test:selfhost:cua": "pnpm run test:selfhost:pi-cua-bridge && pnpm run test:selfhost:cua-mcp && pnpm run test:selfhost:cua-pi-pkg && pnpm run test:selfhost:linux-cua-contract"
   },
   "dependencies": {
     "border-beam": "^1.0.1",
