@@ -123,11 +123,6 @@ fn note_physical_input() {
     crate::portal::cancel_hold(None);
 }
 
-/// 主动打断（例如 cancel_input_holds 被调用）：递增 epoch 作废在途旧命令，但不额外引入宽限延迟。
-pub(crate) fn bump_epoch_manual() {
-    EPOCH.fetch_add(1, Ordering::SeqCst);
-}
-
 /// 判定一个 evdev 原始事件是否属于用户的键鼠动作（纯函数）。
 pub(crate) fn is_user_input_event(ev_type: u16, code: u16, _value: i32) -> bool {
     match ev_type {

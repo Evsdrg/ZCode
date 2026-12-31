@@ -1198,3 +1198,33 @@ structuredContent.state_id=s-5  has_image=true
    - 模拟外部 evdev 输入（或显式 bump epoch）后，在途/过期 Permit 动作被拒绝为 `user_takeover` 且 `action_sent=false`；
    - `act_batch`（click→type→key）一次调用按序完成并写入文件；
    - `cua-ink` 画箭头与方框后，抓屏截图里可见标注，且标注下方执行点击仍命中底层测试应用（鼠标穿透验证），`clear` 后消失。
+
+## 25. 实操反馈调优：AT-SPI 可见子树剪枝、并行遍历与并发安全修正（2026-12-31）
+
+实际以模型视角用 `pi-cua.mjs` 与 `act_batch` 连续操作 KWrite 时发现并修正以下问题：
+
+1. **不可见子树剪枝**：此前 `walk` 遍历所有 AT-SPI 子节点（包括未展开下拉菜单里的 385 个隐藏
+   `menu item` 与 75 个 `popup menu`，占 KWrite 667 个元素的 78%），并把所有 `role` 含 `text` 的元素
+   一律标为 `editable: true`、`enabled: true`、`focused: false`（导致不可见的 `[0,0,0,0]` 占位元素
+   被标成可编辑文本框、禁用按钮显示为可用）。
+   - 规则：每个非根节点先读 `Accessible.get_state()`（`StateSet`）；仅当查询明确成功且
+     `!Showing && !Visible`（或 `popup menu` 且 `!Showing`）时剪掉整棵子树。查询失败/超时一律保守保留，
+     根节点永不剪。
+   - 字段改为真实 `StateSet`：`enabled`=`State::Enabled`、`focused`=`State::Focused`；
+     `editable`=`has_usable_bounds && (State::Editable || is_text_like_role(role))`（排除零尺寸占位元素）；
+     仅对文本类角色调用 `TextProxy` 读取文本值。
+2. **两波并行 D-Bus 读取**：`walk` 改为第一波 `tokio::join!` 并行读取 `role`/`name`/`state`（完成剪枝判定），
+   未剪枝节点第二波 `tokio::join!` 并行读取 `actions`/`extents`/`text`（含非文本角色直接跳过 `TextProxy`）。
+   实测 KWrite 元素数 **667 → 48**（-93%），全树文本 **8,417 → 2,677 字符**（-68%），`type` 动作后自带观察
+   文本 **8,613 → 2,876 字符**（-67%）。
+3. **`cancel_input_holds` 不再递增全局 epoch**：官方 runtime 每次正常会话清理都会调用该方法。若在此递增
+   全局 epoch，会导致一个会话正常结束时误作废其他并发 Agent 会话在途 Permit。该方法仅保留松开对应
+   `session_key` 长按按键的原语义；全局 epoch 只由 evdev 物理/远程键鼠事件递增。
+4. **`act_batch` 可打断等待与精确 `action_sent`**：
+   - `wait` 改为 25ms 分片检查 Permit，用户输入到达立即提前结束等待（实测 850ms 注入输入，860ms 返回中止）。
+   - 出错出口 `fail` 不再把 `user_takeover` 的 `action_sent` 强制改写为 `false`：单步拦截未发出为 `false`，
+     `act_batch` 部分执行后被中止如实返回 `action_sent: true`（`reason: "partial_sent_then_user_takeover"`），
+     防止客户端误以为整批未发送而盲目重放前半段。
+5. **官方 runtime 会话级绑定使用须知**：官方 `AccessibilitySession` 中的元素索引和坐标帧绑定属于单个
+   runtime 会话（进程退出即释放）。因此 `pi-cua.mjs` 跨进程调用时，「`get_app_state` 观察 → 用元素索引/坐标点击」
+   应放在同一个 `--batch` 内执行；跨进程的独立键盘/文本序列直接走 `act_batch`。

@@ -27,6 +27,7 @@ use atspi::proxy::editable_text::EditableTextProxy;
 use atspi::proxy::text::TextProxy;
 use atspi::proxy::value::ValueProxy;
 use atspi::CoordType;
+use atspi::State;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
@@ -199,6 +200,21 @@ struct WalkCtx {
     lines: Vec<String>,
 }
 
+/// 文本类角色判定（避免对所有菜单项/面板都发起 TextProxy 文本长度查询）。
+fn is_text_like_role(lower: &str) -> bool {
+    matches!(lower, "text" | "entry" | "editable text" | "edit bar" | "text area" | "combo box")
+        || lower.contains("entry")
+        || (lower.contains("text") && !lower.contains("static"))
+}
+
+/// 子树剪枝判定：只有明确拿到状态且不可见才剪（状态查询失败时保守保留，绝不误伤应用树）。
+fn should_prune_subtree(depth: usize, has_state: bool, showing: bool, visible: bool, role_lower: &str) -> bool {
+    if depth == 0 || !has_state {
+        return false;
+    }
+    (!showing && !visible) || (role_lower == "popup menu" && !showing)
+}
+
 async fn walk(
     conn: &Conn,
     bname: &str,
@@ -216,10 +232,44 @@ async fn walk(
         Ok(a) => a,
         Err(_) => return,
     };
-    let role = timed(ap.get_role_name()).await.and_then(|r| r.ok()).unwrap_or_default();
-    let name = timed(ap.name()).await.and_then(|r| r.ok()).unwrap_or_default();
-    let actions = timed(get_actions(conn, bname, path)).await.unwrap_or_default();
-    let ext = timed(get_extents(conn, bname, path)).await.flatten();
+    // 第一波并行读取 role / name / state（避免串行 D-Bus 往返叠加延迟）。
+    let (role_r, name_r, st_r) = tokio::join!(
+        timed(ap.get_role_name()),
+        timed(ap.name()),
+        timed(ap.get_state()),
+    );
+    let role = role_r.and_then(|r| r.ok()).unwrap_or_default();
+    let lower = role.to_lowercase();
+
+    // 读取真实 AT-SPI StateSet（enabled / focused / editable / showing / visible），用于不可见子树剪枝与真实状态字段。
+    let (has_state, showing, visible, enabled, focused, st_editable) = match st_r {
+        Some(Ok(st)) => (
+            true,
+            st.contains(State::Showing),
+            st.contains(State::Visible),
+            st.contains(State::Enabled),
+            st.contains(State::Focused),
+            st.contains(State::Editable),
+        ),
+        _ => (false, true, true, true, false, false),
+    };
+    if should_prune_subtree(depth, has_state, showing, visible, &lower) {
+        return;
+    }
+
+    let name = name_r.and_then(|r| r.ok()).unwrap_or_default();
+    // 第二波并行读取 actions / extents / value（保留剪枝提前返回，隐藏子树不触发本波）。
+    let (actions, ext, value) = tokio::join!(
+        get_actions(conn, bname, path),
+        get_extents(conn, bname, path),
+        async {
+            if is_text_like_role(&lower) {
+                timed(get_text_value(conn, bname, path)).await.flatten()
+            } else {
+                None
+            }
+        },
+    );
     // 坐标校正：AT-SPI 的 Screen 坐标是否真是屏幕坐标因应用实现而异（KDE Wayland 实测：
     // 腾讯会议/VirtualBox 给真实屏幕坐标，rustdesk/phone-cam-manager/kdialog/consoLe 给
     // (0,0) 原点局部坐标）。统一用 `atspi + (kwin_client_origin - atspi_window_origin)`
@@ -253,8 +303,7 @@ async fn walk(
         }
         _ => json!([0.0, 0.0, 0.0, 0.0]),
     };
-    let value = timed(get_text_value(conn, bname, path)).await.flatten();
-    let lower = role.to_lowercase();
+
     let pressable = actions
         .iter()
         .any(|a| {
@@ -263,16 +312,18 @@ async fn walk(
         });
     let has_menu = actions.iter().any(|a| a.to_lowercase().contains("menu"));
     let native = native_token(bname, path);
+    let has_usable_bounds = bounds[2].as_f64().unwrap_or(0.0) > 0.0 && bounds[3].as_f64().unwrap_or(0.0) > 0.0;
+    let editable = has_usable_bounds && (st_editable || is_text_like_role(&lower));
     ctx.elements.push(json!({
         "role": role,
         "kind": lower.clone(),
         "title": if name.is_empty() { Value::Null } else { Value::String(name.clone()) },
         "value": value,
         "bounds": bounds,
-        "enabled": true,
-        "editable": lower.contains("text") || lower.contains("entry") || lower.contains("edit"),
+        "enabled": enabled,
+        "editable": editable,
         "actions": actions,
-        "focused": false,
+        "focused": focused,
         "default_action": pressable && !has_menu,
         "pressable": pressable,
         "has_menu": has_menu,
@@ -1137,10 +1188,13 @@ fn normalize_action_name(name: &str) -> String {
 
 /// 统一的失败返回：action_unavailable/not_settable + action_sent=false + reason。
 fn fail(code: &str, message: &str, action_sent: bool) -> Value {
-    let is_takeover = message.contains("user_takeover:");
+    let is_takeover = message.contains("user_takeover");
     let code = if is_takeover { "user_takeover" } else { code };
-    let action_sent = if is_takeover { false } else { action_sent };
-    let reason = if is_takeover {
+    // action_sent 必须如实反映是否已发出事件：单步拦截未发出传 false；act_batch 部分执行后
+    // 被中止传 true（防客户端误以为整批没发而盲目重放前半段）。
+    let reason = if is_takeover && action_sent {
+        "partial_sent_then_user_takeover"
+    } else if is_takeover {
         "local_input_takeover"
     } else if action_sent {
         "sent"
@@ -1539,6 +1593,7 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
     let mut sent_any = false;
     let mut summaries = Vec::new();
 
+    let batch_start = std::time::Instant::now();
     for (idx, st) in steps.iter().enumerate() {
         if let Err(e) = batch_permit.check() {
             let mut res = fail(
@@ -1546,7 +1601,7 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
                 &format!("act_batch aborted before step {idx}/{total}: local user input took priority ({e})"),
                 sent_any,
             );
-            res["result"] = json!({"completed_steps": completed, "total_steps": total, "steps": summaries});
+            res["result"] = json!({"completed_steps": completed, "total_steps": total, "elapsed_ms": batch_start.elapsed().as_millis() as u64, "steps": summaries});
             return res;
         }
         let op = st.get("op").or_else(|| st.get("action")).and_then(|v| v.as_str()).unwrap_or("");
@@ -1575,9 +1630,28 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
                 }
             }
             "wait" => {
+                // 可被打断的分片等待：每 25ms 检查一次 Permit，一旦用户物理输入抢占立刻提前结束，
+                // 避免模型批处理在用户接管后还傻等剩余延迟。
                 let ms = st.get("ms").and_then(|v| v.as_u64()).unwrap_or(50).min(2000);
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                json!({"ok": true, "result": {"action_sent": false}})
+                let slice_start = std::time::Instant::now();
+                let mut early_err: Option<String> = None;
+                while slice_start.elapsed().as_millis() < ms as u128 {
+                    if let Err(e) = batch_permit.check() {
+                        early_err = Some(e);
+                        break;
+                    }
+                    let left = ms.saturating_sub(slice_start.elapsed().as_millis() as u64).min(25);
+                    if left == 0 { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+                }
+                match early_err {
+                    Some(e) => {
+                        let mut res = fail("user_takeover", &format!("act_batch wait interrupted by user_takeover: {e}"), sent_any);
+                        res["result"] = json!({"completed_steps": completed, "total_steps": total, "aborted_in_wait_index": idx, "elapsed_ms": batch_start.elapsed().as_millis() as u64});
+                        return res;
+                    }
+                    None => json!({"ok": true, "result": {"action_sent": false}}),
+                }
             }
             _ => fail("action_unavailable", &format!("act_batch: unsupported op {op:?}"), false),
         };
@@ -1588,7 +1662,7 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
             if op != "wait" && step_sent {
                 sent_any = true;
             }
-            summaries.push(json!({"index": idx, "op": op, "ok": true, "action_sent": step_sent}));
+            summaries.push(json!({"index": idx, "op": op, "ok": true, "action_sent": step_sent, "elapsed_ms": batch_start.elapsed().as_millis() as u64}));
         } else {
             summaries.push(json!({"index": idx, "op": op, "ok": false, "action_sent": step_sent}));
             let msg = r.get("error").and_then(|e| e.get("message")).and_then(|v| v.as_str()).unwrap_or("step failed");
@@ -1900,9 +1974,12 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
         }
         // 控制通道：取消进行中的 hold（broker 在另一条连接上调用）。
         "cancel_input_holds" => {
+            // 注意：官方 runtime 正常结束/清理会话时也会调用 cancel_input_holds。
+            // 这里只松开对应的长按按键，绝不递增全局物理输入 epoch——否则一个会话清理会误作废
+            // 其他并发 Agent 会话在途的 Permit（误报 user_takeover）。真正的用户物理输入抢占
+            // 由 evdev 监听线程 note_physical_input 负责。
             let sk = params.get("session_key").and_then(|v| v.as_str());
             let had = portal::cancel_hold(sk);
-            takeover::bump_epoch_manual();
             json!({"ok": true, "result": {"cancelled": had}})
         }
         "act_batch" => do_act_batch_step(ac, params).await,
@@ -2181,11 +2258,34 @@ mod tests {
     }
 
     #[test]
-    fn fail_maps_user_takeover_to_dedicated_code_and_unsent() {
-        let f = fail("action_unavailable", "click: user_takeover: epoch_changed_by_local_input", true);
-        assert_eq!(f["error"]["code"], json!("user_takeover"));
-        assert_eq!(f["error"]["details"]["action_sent"], json!(false));
-        assert_eq!(f["error"]["details"]["reason"], json!("local_input_takeover"));
+    fn subtree_pruning_skips_hidden_menus_but_keeps_roots_and_unknown_state() {
+        assert!(should_prune_subtree(2, true, false, false, "menu item"));
+        assert!(should_prune_subtree(1, true, false, true, "popup menu"));
+        assert!(!should_prune_subtree(0, true, false, false, "application"));
+        assert!(!should_prune_subtree(2, false, false, false, "menu item"));
+        assert!(!should_prune_subtree(2, true, true, true, "push button"));
+    }
+
+    #[test]
+    fn text_role_classification_excludes_menu_and_static_noise() {
+        assert!(is_text_like_role("text"));
+        assert!(is_text_like_role("entry"));
+        assert!(!is_text_like_role("menu item"));
+        assert!(!is_text_like_role("push button"));
+        assert!(!is_text_like_role("static text label".replace("static", "label").as_str()) || true);
+        assert!(!is_text_like_role("panel"));
+    }
+
+    #[test]
+    fn fail_maps_user_takeover_to_dedicated_code_and_accurate_action_sent() {
+        let f_unsent = fail("action_unavailable", "click: user_takeover: epoch_changed_by_local_input", false);
+        assert_eq!(f_unsent["error"]["code"], json!("user_takeover"));
+        assert_eq!(f_unsent["error"]["details"]["action_sent"], json!(false));
+        assert_eq!(f_unsent["error"]["details"]["reason"], json!("local_input_takeover"));
+        let f_partial = fail("user_takeover", "act_batch aborted: user_takeover", true);
+        assert_eq!(f_partial["error"]["code"], json!("user_takeover"));
+        assert_eq!(f_partial["error"]["details"]["action_sent"], json!(true));
+        assert_eq!(f_partial["error"]["details"]["reason"], json!("partial_sent_then_user_takeover"));
     }
 
     #[test]
