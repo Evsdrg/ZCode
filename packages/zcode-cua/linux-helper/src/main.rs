@@ -1517,16 +1517,23 @@ async fn do_click_step(ac: &AccessibilityConnection, params: &Value) -> Value {
             }
 
             // 原始坐标点击：若给了 expected_pid，先用 KWin 几何核对目标点窗口归属（未点击前 fail-closed）。
-            let geoms = kwin::list_window_geometries().await;
+            // 若目标窗口只是暂时被其他窗口遮挡，先尝试激活目标窗口到前台并重新复核，复核不过才拒绝。
+            let mut geoms = kwin::list_window_geometries().await;
             if !geoms.is_empty() {
                 if let Some(exp) = expected_pid {
                     let top_pid = kwin::top_pid_at(x, y, &geoms);
                     if top_pid != Some(exp) {
-                        return fail(
-                            "action_unavailable",
-                            &format!("click: window at point ({top_pid:?}) does not match expected_pid {exp}"),
-                            false,
-                        );
+                        let _ = kwin::activate_window_by_pid(exp).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        geoms = kwin::list_window_geometries().await;
+                        let top_after = kwin::top_pid_at(x, y, &geoms);
+                        if top_after != Some(exp) {
+                            return fail(
+                                "action_unavailable",
+                                &format!("click: window at point ({top_after:?}) does not match expected_pid {exp}"),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -1588,6 +1595,17 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
     };
     let steps = &steps_vec;
     let total = steps.len();
+    // 可选 app_ref：若指定了目标应用，先将其激活到前台再执行步骤，避免多窗口桌面下
+    // 后续 type_text 打进当前焦点所在的其他窗口。
+    if let Some(ar) = params.get("app_ref").filter(|v| v.is_object()) {
+        let has_pid = ar.get("pid").and_then(|v| v.as_i64()).is_some();
+        let has_name = ar.get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if has_pid || has_name {
+            if let Err(fe) = focus_app_for_input("act_batch", ac, params).await {
+                return fe;
+            }
+        }
+    }
     let batch_permit = takeover::Permit::new();
     let mut completed = 0usize;
     let mut sent_any = false;

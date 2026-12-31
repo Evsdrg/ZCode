@@ -130,6 +130,8 @@ def run_daemon():
     from PyQt5.QtWidgets import QApplication, QWidget
 
     app = QApplication(sys.argv[:1])
+    app.setApplicationName("cua-ink-overlay")
+    app.setDesktopFileName("cua-ink-overlay")
     app.setQuitOnLastWindowClosed(False)
 
     # 单实例保护（清理崩溃遗留的死 socket，若确有活守护进程则退出）

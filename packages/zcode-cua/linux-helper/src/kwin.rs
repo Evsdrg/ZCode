@@ -224,6 +224,11 @@ pub(crate) fn parse_window_geometries(lines: &[String]) -> Vec<WindowGeometry> {
         if parts.len() != 7 {
             continue;
         }
+        // 排除本地 Overlay Ink 画屏层：它是全屏鼠标穿透的透明窗口，不应被视为遮挡者。
+        let cls = parts[0].trim().to_ascii_lowercase();
+        if cls == "cua-ink-overlay" || parts[1].trim() == "cua-ink-overlay" {
+            continue;
+        }
         if let (Some(frame), Some(client)) = (parse4(parts[3]), parse4(parts[4])) {
             out.push(WindowGeometry {
                 resource_class: parts[0].to_string(),
@@ -391,6 +396,17 @@ mod tests {
         assert_eq!(geoms[1].client, (0.0, 30.0, 640.0, 450.0));
         assert!(geoms[1].minimized);
         assert!(!geoms[1].focused);
+    }
+
+    #[test]
+    fn overlay_ink_window_is_excluded_from_geometries() {
+        let sep = "\u{1}";
+        let l1 = format!("cua-ink-overlay{sep}{sep}999{sep}0,0,1920,1080{sep}0,0,1920,1080{sep}0{sep}0");
+        let l2 = format!("kwrite{sep}Doc{sep}123{sep}100,100,600,400{sep}110,130,580,370{sep}0{sep}1");
+        let geoms = parse_window_geometries(&[l1, l2]);
+        assert_eq!(geoms.len(), 1);
+        assert_eq!(geoms[0].pid, 123);
+        assert_eq!(top_pid_at(200.0, 200.0, &geoms), Some(123));
     }
 
     #[test]

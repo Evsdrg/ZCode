@@ -1228,3 +1228,64 @@ structuredContent.state_id=s-5  has_image=true
 5. **官方 runtime 会话级绑定使用须知**：官方 `AccessibilitySession` 中的元素索引和坐标帧绑定属于单个
    runtime 会话（进程退出即释放）。因此 `pi-cua.mjs` 跨进程调用时，「`get_app_state` 观察 → 用元素索引/坐标点击」
    应放在同一个 `--batch` 内执行；跨进程的独立键盘/文本序列直接走 `act_batch`。
+
+## 26. pi `codemode` 与本机 CUA 的适配规格与实测结论（2026-12-31）
+
+### 26.1 pi codemode 机制要点（pi 1.11.0）
+
+- `codemode` 是内置扩展工具，模型输出原生 JS 在 **QuickJS 沙箱** async 函数体里运行：支持顶层 `await`/`return`，
+  支持首行 `// @options: {"max_output_tokens": ..., "timeout_ms": ...}`。
+- 沙箱无 Node API、无 fs/网络、**无 setTimeout 等定时器**；外部交互只能通过 `tools.<name>(args)`、`models` 与 `image()`。
+  `bash` 在脚本内 resolve 为 `{ output, exit_code, ... }`（最多 1 MiB，非模型端 50KB 截断）；MCP 工具 resolve 为
+  `CallToolResult`（含 `content` 与 `structuredContent`）。`image(block)` 可直接接收 MCP 的 `image` block。
+- 启用方式：`--tools +codemode`、`settings.json` `"defaultTools": ["+codemode"]`，或 `mcp.json` 中有 `exposure: "codemode"`
+  的 server 连接时自动激活（`autoEnableCodemode` 默认 `true`）。`codemode.mode` 为 `"only"` 时其他工具不直接声明给模型。
+- 注意 `--no-extensions` 会禁用内置扩展（含 `builtin:codemode`）。事件流中脚本内的子工具调用带 `parentToolCallId` 指向
+  外层 `codemode` 调用。
+
+### 26.2 三条接入路径的实测对比
+
+1. **推荐：本地离散 CUA MCP server + `exposure: "codemode"`**（`scripts/cua/cua-mcp-server.mjs`，零外部依赖）
+   - server 常驻同一个官方 `createComputerUseRuntime` 与固定 `sessionId` → `AccessibilitySession` 跨 MCP 调用保持，
+     元素索引、坐标帧绑定、三态增量基线都能复用（实测 `get_app_state` 后另一次 MCP 调用 `left_click(index)` 成功）。
+   - 7 个工具：`list_apps` / `get_app_state` / `left_click` / `type_text` / `press_key` / `act_batch`（可选 `app_ref` 先激活
+     目标窗口）/ `ink`（Overlay 画屏）。保留退出快捷键安全门；`structuredContent.elements` 提供精简结构化数组供
+     脚本 `.filter()`；图片块直接透传给 codemode `image()`。
+   - 实测（同任务 `kimi-k3.2-flash` 单次样本）：Codemode+MCP 顶层 3 次 `codemode` 调用、提示词处理总量（input+cacheRead）
+     **20.8k tokens**、总墙钟 **18.4s**；对照组直接逐个调用 `exposure: "direct"` 工具为 6+1 次顶层调用、**34.1k tokens**、
+     **123.0s**。增益主要来自中间观察留在脚本内部不回灌模型、减少模型推理往返与截图重复进上下文。
+2. **零配置可用：codemode + `tools.bash` 调 `pi-cua.mjs` / `cua-ink`**（无需 MCP）
+   - 实测可行（模型在一次脚本里循环调 `pi-cua.mjs key/type` 完成输入保存）。但每次 `node pi-cua.mjs` 约 550ms 进程开销，
+     且跨 `bash` 调用不共享官方会话（元素索引/坐标帧绑定跨进程失效），适合独立键盘序列或跨进程 `act_batch`。
+3. **不推荐：官方 `node-repl-host` 自带 MCP `js` 工具**
+   - 官方 server.js 只暴露单个 `js` 工具，每次调用创建全新 Node worker 内核（`finally { session.dispose() }`），需每次重新
+     bootstrap `agent` 绑定；放进 pi codemode 会形成 QuickJS→Node 双层代码沙箱嵌套且每次状态清零。
+
+### 26.3 本机交互冲突修正
+
+- `kwin.rs` 窗口几何列表排除 `cua-ink-overlay`（`applicationName`/`desktopFileName` 设为该值）：避免画屏的全屏透明置顶层
+  被 `top_pid_at` 误判为遮挡窗口（曾实测导致 `click` 报 `window at point does not match expected_pid`）。
+- `click` 坐标回落路径在目标点被其他窗口遮挡且给了 `expected_pid` 时，先 `activate_window_by_pid` 激活目标窗口到前台，
+  重新读取几何并复核，复核仍不匹配才 fail-closed。
+- `act_batch` 支持顶层可选 `app_ref`：执行前通过 KWin 激活目标应用窗口到前台，避免多窗口下打进错误焦点窗口。
+
+### 26.4 接入方式（按需手动配置，默认不改动用户全局配置）
+
+`~/.pi/agent/mcp.json`（或项目 `.pi/mcp.json` 配合项目信任）：
+```json
+{
+  "mcpServers": {
+    "cua": {
+      "type": "stdio",
+      "command": "/usr/bin/node",
+      "args": ["/opt/helloworld/zcode/scripts/cua/cua-mcp-server.mjs"],
+      "env": { "ZCODE_CUA_PERMISSION_BROKER_SOCKET": "/tmp/zcode-cua-linux-helper-1000.sock" },
+      "exposure": "codemode",
+      "timeout": 120,
+      "description": "Local Linux CUA (element/coordinate control, batch actions, overlay ink)."
+    }
+  }
+}
+```
+可选在 `settings.json` 设 `"codemode": { "mode": "only" }` 让模型只通过 codemode 编排工具；手机/多会话并行时
+物理输入抢占对全部客户端一视同仁生效。测试命令：`pnpm test:selfhost:cua-mcp`。
