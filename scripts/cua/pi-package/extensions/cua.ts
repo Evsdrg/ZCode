@@ -19,6 +19,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { drawGridOnImage, probeImageSize, screenToImagePoint } from "./image-grid.mjs";
+import { FastCuaRuntime } from "./fast-runtime.mjs";
 
 const lastFrameCacheByPid = new Map();
 let lastFrameCacheAny: { windowBounds: number[]; imageWidth: number; imageHeight: number } | null = null;
@@ -170,6 +171,10 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
   // 保证任何工具在首次 getRuntime() 之前就使用安全门前也不会出现未定义引用。
   const bridge = await import(pathToFileURL(BRIDGE_MODULE).href);
   const preflightStep = bridge.preflightStep;
+  // 默认走插件直连快路径（常驻双通道 socket，无官方 ActionSettler 固定睡眠）；
+  // CUA_PI_OFFICIAL_RUNTIME=1 时回退原官方 rt.execute 路径用于 A/B 对照与紧急回退。
+  const useOfficialRuntime = process.env.CUA_PI_OFFICIAL_RUNTIME === "1";
+  const fastRt = new FastCuaRuntime({ helperSocket: HELPER_SOCKET });
 
   function getRuntime() {
     if (!rtPromise) {
@@ -198,6 +203,7 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    fastRt.dispose();
     if (rtPromise) {
       const rt = await rtPromise.catch(() => null);
       rtPromise = null;
@@ -349,6 +355,10 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     }),
     outputSchema: StateResultSchema,
     async execute(_id, params: any, _signal, _onUpdate, ctx) {
+      if (!useOfficialRuntime) {
+        const sc = await fastRt.getAppState(params);
+        return { content: [{ type: "text" as const, text: sc.treeText }, ...(sc.image ? [sc.image] : [])], details: { ok: sc.ok, elementCount: sc.elementCount }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
+      }
       const { overlay_grid, ...restParams } = params;
       const args = { include_screenshot: true, ...restParams };
       const res = await runOfficial("get_app_state", args, ctxOf(ctx));
@@ -403,6 +413,10 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
         const sc = { ok: false, actionSent: false, message: pf.refused.texts.join("\n"), image: null };
         return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };
       }
+      if (!useOfficialRuntime) {
+        const sc = await fastRt.leftClick(pf.args);
+        return { content: [{ type: "text" as const, text: sc.message }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
+      }
       const res = await runOfficial("left_click", pf.args, ctxOf(ctx));
       const sc = toActionResult(res);
       return { content: [{ type: "text" as const, text: sc.message }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
@@ -427,6 +441,11 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
       if (pf.refused) {
         const sc = { ok: false, actionSent: false, message: pf.refused.texts.join("\n"), image: null };
         return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };
+      }
+      if (!useOfficialRuntime) {
+        const sc = await fastRt.typeText(pf.args);
+        if (pf.warn && sc.ok) sc.message = `${pf.warn}\n${sc.message}`;
+        return { content: [{ type: "text" as const, text: sc.message }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
       }
       const realRes = await runOfficial("type", pf.args, ctxOf(ctx));
       const sc = toActionResult(realRes);
@@ -453,6 +472,10 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
         const sc = { ok: false, actionSent: false, message: pf.refused.texts.join("\n"), image: null };
         return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };
       }
+      if (!useOfficialRuntime) {
+        const sc = await fastRt.pressKey(pf.args);
+        return { content: [{ type: "text" as const, text: sc.message }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
+      }
       const res = await runOfficial("key", pf.args, ctxOf(ctx));
       const sc = toActionResult(res);
       return { content: [{ type: "text" as const, text: sc.message }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
@@ -463,11 +486,12 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     ...common,
     name: "cua__act_batch",
     label: "CUA act_batch",
-    description: "在本机一次连续执行 1~16 步动作（click/press_key/type_text/scroll/wait），可传 app_ref 先激活目标窗口。返回 completedSteps/totalSteps 与每步明细；用户物理输入中途接管会提前中止。",
+    description: "在本机一次连续执行 1~16 步动作（click/press_key/type_text/scroll/wait），可传 app_ref 先激活目标窗口。返回 completedSteps/totalSteps 与每步明细；用户物理输入中途接管会提前中止。传 return_state:'compact'|'full' 可在批结束后同一次调用直接带回末尾元素树/截图，省去再单独调 get_app_state。",
     promptGuidelines: [ORCHESTRATION_GUIDELINE],
     parameters: Type.Object({
       steps: Type.Array(Type.Object({}, { description: "动作步骤，如 {op:'press_key',text:'ctrl+s'} 或 {op:'type_text',text:'...'}" })),
       app_ref: Type.Optional(Type.Object({})),
+      return_state: Type.Optional(Type.String({ description: "批结束是否附带目标窗口状态：none（默认）/ compact（元素树）/ full（元素树+截图）" })),
     }),
     outputSchema: Type.Object({
       ok: Type.Boolean(),
@@ -477,12 +501,18 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
       elapsedMs: Type.Number(),
       errorCode: Type.String(),
       errorMessage: Type.String(),
+      elements: Type.Optional(Type.Array(ElementItem)),
+      treeText: Type.Optional(Type.String()),
+      snapshotMode: Type.Optional(Type.String()),
+      image: Type.Optional(Type.Union([ImageBlock, Type.Null()])),
     }),
     async execute(_id, params: any) {
       try {
-        const r = await callHelperSocket("act_batch", params, 90000);
+        // act_batch 参数只下发 steps / app_ref，剔除插件专用的 return_state（避免 helper 收到多余字段）
+        const { return_state: retState, ...batchParams } = params;
+        const r = await callHelperSocket("act_batch", batchParams, 90000);
         const rr = r.result || {};
-        const sc = {
+        const sc: any = {
           ok: r.ok === true,
           completedSteps: rr.completed_steps ?? 0,
           totalSteps: rr.total_steps ?? params.steps?.length ?? 0,
@@ -491,7 +521,17 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
           errorCode: r.error?.code ?? "",
           errorMessage: r.error?.message ?? "",
         };
-        return { content: [{ type: "text" as const, text: JSON.stringify(sc) }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
+        if (sc.ok && (retState === "compact" || retState === "full") && params.app_ref?.pid) {
+          await new Promise((res) => setTimeout(res, 40));
+          const obs = await fastRt.getAppState({ app_ref: params.app_ref, include_screenshot: retState === "full" });
+          if (obs.ok) {
+            sc.elements = obs.elements;
+            sc.treeText = obs.treeText;
+            sc.snapshotMode = obs.snapshotMode;
+            sc.image = obs.image;
+          }
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...sc, elements: undefined, image: undefined }) }], details: { ok: sc.ok }, structuredContent: sc, ...(sc.ok ? {} : { isError: true }) };
       } catch (e: any) {
         const sc = { ok: false, completedSteps: 0, totalSteps: params.steps?.length ?? 0, steps: [], elapsedMs: 0, errorCode: "transport_error", errorMessage: String(e?.message || e) };
         return { content: [{ type: "text" as const, text: sc.errorMessage }], details: sc, structuredContent: sc, isError: true };

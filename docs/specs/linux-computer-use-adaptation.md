@@ -1493,3 +1493,50 @@ structuredContent.state_id=s-5  has_image=true
 4. **可见窗口标识**：真实桌面 `cua__list_apps` 返回 VS Code/Winc/KiCad/VBox×3 及 `plasmashell`（`桌面 @ QRect(...)`）`hasVisibleWindow: true` 且带正确 `windowTitle`；Telegram 与 LocalSend（托盘）`hasVisibleWindow: false`。
 5. **脚本清理**：helper 收到 SIGTERM 时正确卸载常驻 KWin 脚本并删除 `/run/user/1000/zcode_cua_kwin_bridge.js`（新 helper 启动后立即重建）；契约测试使用独立总线名并在清理时同步 `unloadScript`，不残留 KWin 测试脚本。
 6. **门禁**：`cargo test --offline --release` 30 项通过；`pnpm test:selfhost:cua` 四组全部通过；`pnpm typecheck` exit 0；`pnpm architecture:check --changed` 0 violations；`pnpm lint` 0 error（540 既有 warning）。
+
+## 31. 操作路径解耦与性能提速：插件直连快路径 + helper 执行/截图底层优化（2027-01-02 规格）
+
+### 31.1 实测瓶颈结论（spec 第 31 节设计依据）
+
+实测数据（见 `/opt/helloworld/agentTmp/cua-perf-study-20270102/` 归档）证明：底层 portal 按键注入仅 0.6～1.4ms、KWin 几何缓存已 5～7ms，耗时几乎全部集中在中间包装层与观察链路：
+
+1. **官方闭源 runtime 固定等待与连接放大**：每次 `rt.execute` 串行新建 3 个 socket 连接（`application_info` 显示上下文 + `capture_app` 等），每个新连接先花 ~10ms `authenticate`（helper 在读第一行前做 AT-SPI D-Bus 初始化）；`ActionSettler` `postActionMs=300ms` 在动作前后各睡一次，树未变化时再触发 `observationBaseMs=1000ms`（上限 5s）稳定性轮询。同负载 3 次按键+观察：插件默认路径 **3583ms**，helper 原生 `act_batch` + 一次观察 **210ms**。
+2. **helper 内部可消除的固定开销**：`focus_app_for_input` 在目标窗口已聚焦时仍 `activate_window_by_pid` 并固定 `sleep(120ms)`（导致 `press_key_to_app` 150ms vs 纯 `press_key` 1ms）；原始坐标点击前每次执行 `activate_window_at` 一次性脚本；截图时无论是否被遮挡都跑 `raise_window_for_capture`/`restore_after_capture` 两次一次性脚本，且 `crop_png` 每次 spawn `gst-launch-1.0` 子进程写删 `/tmp` 两个临时文件做裁剪（额外 70～220ms）；`walk` 兄弟节点串行递归（180 元素 ~95ms）；`ensure_atspi_enabled` 每次调用都发 D-Bus `get_property`。
+3. **重复快照计算**：helper `capture_app` 已返回 `snapshot_mode`（`full`/`delta`/`no_change`）、`changes`、`state_id` 与全量 `elements`，官方 runtime 再算一遍全量指纹 diff。
+
+### 31.2 状态所有者与架构边界
+
+- **状态所有者**：
+  - 插件侧 `fast-runtime.mjs`（纯 `.mjs` 模块）持有两条常驻 Unix socket 连接（`action` 动作通道严格串行队列，`read` 观察通道独立互不阻塞；断线自动重连，但**已发出的请求绝不自动重放**）。插件侧持有按 `pid` 的最近一次观察缓存（`elements` 索引、`native` token、`bounds`、`pointerRect` 屏幕投影矩形、`imageWidth/imageHeight`）。会话结束（`session_shutdown`）或切换回官方模式时关闭连接。
+  - 不在闭源包（`node-repl-host/server.js`）打任何补丁；保留环境变量 **`CUA_PI_OFFICIAL_RUNTIME=1`**：置为 `"1"` 时插件 `get_app_state`/`left_click`/`type_text`/`press_key` 全部回退原 `rt.execute` 路径（用于 A/B 对照和紧急回退）。
+- **接口契约（保持对外工具 schema 与默认语义不变）**：
+  - `get_app_state`：返回字段与第 29 节一致（含 `windowBounds`、`imageWidth`、`imageHeight`、`image`；`overlay_grid:true` 继续叠加在返回图片上，坐标直接读网格）。坐标投影以 helper `capture_app` 返回的 `pointer` 矩形（raster 对应的屏幕逻辑矩形，缺失回退 `window.bounds`）与图片像素尺寸做线性换算（与官方 `projectFramePixelToPointer` 公式一致）。
+  - `left_click`：`target` 三种形式含义不变。`element` 索引从插件最近一次该 `pid`（未指定则最近一次）的观察缓存解析，先尝试 AT-SPI 原生 `element_perform_action`（`{native, action:"Press"}`，无需抢前台焦点）；若失败且响应 `details.action_sent !== true`（确认未发出鼠标事件）或元素无 native，回退到该元素非零 `bounds` 中心的屏幕坐标点击（`click` 带 `expected_pid` 遮挡保护）；索引不存在返回 `ok:false, actionSent:false` 并提示先观察。
+  - `return_state` 语义与默认值：`compact`（默认）/`full`/`none` 不变；`compact`/`full` 在动作成功后由插件做极短自适应 settle（点击类 80ms、键盘/文本类 30ms）后通过 `read` 通道调一次 helper `capture_app`（`compact` 不带截图，`full` 带截图）构造紧凑状态；`treeText` 在 `snapshot_mode === "no_change"` 时只输出简短未变化提示，避免全树刷屏；`actionSent` 取动作返回的 `action_sent`，`effectEvidence` 由前后 `state_id`/`snapshot_mode` 推导。动作失败（`r.ok === false`）直接返回失败详情，不自动追加观察。
+  - `act_batch`：新增可选 `return_state`（`"none"` 默认保持现有兼容、`"compact"`、`"full"`）与可选 `include_screenshot`；当 `return_state !== "none"` 且给了 `app_ref`（或解析出 pid）时，批执行结束后在同一次工具调用内附带返回 `elements`/`treeText`/`snapshotMode`（`full` 时含 `image`），减少一轮模型往返。
+  - 安全边界：`left_click`/`type_text`/`press_key` 仍先过 `preflightStep`（退出快捷键拒绝等）；底层 `click` 保留 `expected_pid` 遮挡复核，`press_key_to_app`/`type_text_to_app` 保留焦点与 `user_takeover` Permit 保护；`screen_coordinate` 越界仍 fail-closed。
+
+### 31.3 helper Rust 底层优化规则（方案 B）
+
+1. **聚焦缓存免盲睡**：`focus_app_for_input` 先用内存 KWin 几何缓存判断该 `pid` 是否有 `focused && !minimized` 窗口：已聚焦直接返回 `Ok(pid)`（0ms sleep）；未聚焦才调 `activate_window_by_pid`，随后每 15ms 轮询缓存 `focused` 位，命中即提前返回（上限 150ms 到点放行，不破坏原容错）。原始坐标点击 `do_click_step` 若目标点已在当前最顶且已聚焦窗口内则跳过 `activate_window_at` 一次性脚本；`expected_pid` 遮挡恢复路径的固定 150ms sleep 改为缓存轮询提前命中（上限 200ms）。
+2. **纯内存 PNG 裁剪与无遮挡免 raise**：`png = "0.18.1"`（离线 cache 已有），`crop_png` 改为进程内解码（统一转 8-bit RGBA）、按 margins `(l, t, r, b)` 精确裁剪（输出宽高严格 `W-l-r`、`H-t-b`）、编码 PNG 字节返回（零子进程、零临时文件）。`capture_app` 截图前检查 `all_geoms` 中位于目标窗口之上（从顶到底数组索引更小）的其他 pid 非最小化窗口 client 矩形是否与目标 client 矩形相交：完全无遮挡时跳过 `raise_window_for_capture` 与 `restore_after_capture`，有遮挡才走原抬升/恢复流程。
+3. **`walk` 浅层有界并发保序**：`walk` 内部返回局部 `WalkCtx` 并由父层按子索引合并；在子节点数 > 1 时用同任务内 `poll_fn` 协作并发采集兄弟子树（子任务持独立局部 `WalkCtx`，不跨线程、不占用阻塞信号量，嵌套并发无死锁；每层批大小 8 限流），按原 `child_specs` 顺序合并到父 `WalkCtx` 并按 `MAX_ELEMENTS` 截断，保证元素索引顺序与旧串行实现一致。
+4. **连接懒加载 AT-SPI 与权限缓存**：`handle_conn` 内按需（首次业务 dispatch 前）创建 `AccessibilityConnection` 并调一次 `ensure_atspi_enabled`；`authenticate`/`ping`/`broker_info` 不触发 D-Bus 初始化。`ensure_atspi_enabled` 增加 60s 进程级成功缓存，60s 内直接返回不发 D-Bus 查询。
+
+### 31.4 验收场景
+
+1. **单元与离线测试**：`crop_png` 纯内存裁剪尺寸与像素精确（编码→解码往返像素断言）；`walk` 并发合并顺序与索引一致性单测；插件离线契约测试覆盖直连快路径（假 helper socket）与 `CUA_PI_OFFICIAL_RUNTIME=1` 回退路径均通过；原线协议契约测试与 `test:selfhost:cua` 全绿。
+2. **性能实测对比（同机真实桌面）**：单步 `press_key`/`left_click` `compact` 耗时从 ~800～1200ms 降至 <150ms；连续 3 次动作+观察总耗时从 ~3583ms 降至 <400ms；`press_key_to_app` 在窗口已聚焦时 <10ms；截图 `capture_app`（无遮挡）耗时显著下降且无临时文件产生；`authenticate` 热响应 <2ms。
+3. **精度与安全回归**：真实窗口（KWrite 临时文件）中文输入、元素点击/坐标网格点击落点准确，退出快捷键拦截仍生效，`user_takeover` 物理输入抢占仍生效；`act_batch` 默认返回与新增末尾观察字段正确；`CUA_PI_OFFICIAL_RUNTIME=1` 路径正常工作。
+
+### 31.5 实机验收结果（2027-01-02 实测）
+
+1. **插件直连快路径（生产新 helper + 临时 KWrite 真实输入验收）**：
+   - 元素 `left_click`（`return_state:"none"`）实测 **15ms**（原官方路径约 500～1200ms）；`press_key` `none` **1ms**；`coordinate` 点击 `none` <1～2ms。
+   - `ctrl+s` 保存 + `compact` 元素树回传 **59ms**（原路径约 800～1300ms）；连续 3 次动作含中文的 compact 链路中中文因走 Klipper 剪贴板还原（固定 ~350ms 保护窗）单次 `type_text` compact 约 **440ms**（纯按键/快捷键 compact 为 59ms 量级）。
+   - 重复 `get_app_state({include_screenshot:false})` 命中无变化仅 **21ms**，`snapshotMode:"no_change"`，返回 `treeText` 仅 **51 字符**。
+   - **`act_batch` 4 步（Ctrl+End → Return → 中文输入 → Ctrl+S）+ `return_state:"compact"` 末尾紧凑树一次调用耗时 484ms**，`completedSteps=4` 且带完整 `elements`，磁盘文件精确落盘。
+2. **精度与回归验证**：中文连续输入（`Alpha 中文一` / `Beta 中文二` / `Gamma 第三行`）落盘逐字正确无丢字重复；compact 无截图观察不覆盖上次截图投影缓存修复后，`coordinate` 图片像素点击精确定位到第 1 行字符间（实测文本插入位置精确）。`screen_coordinate` 越界拒绝、退出快捷键 `preflightStep` 拦截、`user_takeover` 物理输入抢占保护均保留。
+3. **helper 底层优化实测**：新 socket `authenticate` 懒初始化响应 **0.06ms**（原 ~10ms）；已聚焦窗口 `press_key_to_app` **0.4ms**（原 150ms）；纯内存 `png` 裁剪 + 无遮挡免 raise 后截图额外开销从 70～220ms 降到 **~20ms**；KWin 窗口缓存桥未遮挡时跳过 raise/restore 不再抖动窗口 keepAbove。
+4. **兼容与回退**：ZCode 闭源官方 runtime（`rt.execute` 直连新生产 helper）带截图 `get_app_state` **126ms**、纯按键 `return_state:none` **22ms** 且正常返回（ZCode 内电脑控制同步受益）；`CUA_PI_OFFICIAL_RUNTIME=1` 插件回退路径实测 `ok:true` 正常。
+5. **门禁**：`cargo test --offline` 32 项通过（含新增 PNG 裁剪像素测试）；`pnpm test:selfhost:cua` 四组全部通过（离线契约同时覆盖默认快路径与官方回退路径）；`pnpm typecheck` exit 0；`pnpm lint` 0 error；`pnpm architecture:check --changed` 0 violations。

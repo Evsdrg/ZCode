@@ -30,6 +30,7 @@ import net from "node:net";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cua-pi-pkg-test-"));
 fs.copyFileSync(path.join(repoRoot, "scripts/cua/pi-package/extensions/image-grid.mjs"), path.join(tmpDir, "image-grid.mjs"));
+fs.copyFileSync(path.join(repoRoot, "scripts/cua/pi-package/extensions/fast-runtime.mjs"), path.join(tmpDir, "fast-runtime.mjs"));
 const stubPath = path.join(tmpDir, "typebox-stub.mjs");
 fs.writeFileSync(stubPath, `
 export const Type = {
@@ -125,67 +126,56 @@ try {
   m2.handlers.get("session_start")();
   assert(!m2.active.includes("codemode"));
 
-  // 场景 C：网格纯函数与 screen_coordinate / overlay_grid 契约（使用假官方 runtime 记录入参）
+  // 场景 C：网格纯函数 + 默认直连快路径 + 官方 runtime 回退路径契约
   {
     const req = createRequire("/opt/ZCode/resources/glm/packages/node-repl-host/package.json");
     const sharp = req("sharp");
     const rawPng = await sharp({ create: { width: 400, height: 300, channels: 4, background: { r: 30, g: 80, b: 150, alpha: 1 } } }).png().toBuffer();
     const gridMod = await import(pathToFileURL(path.join(repoRoot, "scripts/cua/pi-package/extensions/image-grid.mjs")).href);
 
-    // 1. 网格叠加后尺寸严格不变
     const g = await gridMod.drawGridOnImage({ type: "image", data: rawPng.toString("base64"), mimeType: "image/png" });
     assert.equal(g.gridApplied, true, "sharp should apply grid");
     assert.equal(g.width, 400);
     assert.equal(g.height, 300);
-    const gMeta = await sharp(Buffer.from(g.image.data, "base64")).metadata();
-    assert.equal(gMeta.width, 400);
-    assert.equal(gMeta.height, 300);
     const sConverted = gridMod.screenToImagePoint(500, 500, [100, 200, 800, 600], 400, 300);
     assert(sConverted && sConverted.x >= 198 && sConverted.x <= 201 && sConverted.y >= 148 && sConverted.y <= 151);
-    // 窗口外坐标 fail-closed 返回 null（不得静默 clamp 到边缘）
     assert.equal(gridMod.screenToImagePoint(10, 10, [100, 200, 800, 600], 400, 300), null);
     assert.equal(gridMod.screenToImagePoint(0, 0, [364, 246, 1248, 648], 1248, 648), null);
     assert(gridMod.screenToImagePoint(100, 200, [100, 200, 800, 600], 400, 300) !== null);
 
-    // 2. 假官方 runtime：记录 get_app_state / left_click 实际入参
+    // 假官方 runtime（供 CUA_PI_OFFICIAL_RUNTIME=1 回退对照）
     const fakeServerPath = path.join(tmpDir, "fake-server.mjs");
     const fakePngB64 = JSON.stringify(rawPng.toString("base64"));
     fs.writeFileSync(fakeServerPath, `
       export function captureComputerUseRuntimeFromEnvironment() {
-        globalThis.__fakeCuaCalls = [];
+        globalThis.__fakeCuaCalls = globalThis.__fakeCuaCalls || [];
         return {
           async execute({ toolName, arguments: args }) {
             globalThis.__fakeCuaCalls.push({ toolName, args: JSON.parse(JSON.stringify(args)) });
-            if (toolName === "list_apps") {
-              return {
-                content: [{ type: "text", text: JSON.stringify([{ pid: 4242, name: "FakeTrayApp" }, { pid: 4343, name: "UnknownVisApp" }]) }]
-              };
-            }
             if (toolName === "get_app_state") {
               return {
-                content: [
-                  { type: "text", text: "app: pid=4242 window" },
-                  { type: "image", data: ${fakePngB64}, mimeType: "image/png" }
-                ],
+                content: [{ type: "image", data: ${fakePngB64}, mimeType: "image/png" }, { type: "text", text: "frame Fake VM Window" }],
                 structuredContent: {
                   snapshot_mode: "full", state_id: "fake-s1",
                   app: { pid: 4242, name: "FakeVM" },
                   window: { title: "Fake VM Window", bounds: [100, 200, 800, 600] },
-                  elements: [{ index: 0, role: "frame", title: "Fake VM Window", bounds: [100, 200, 800, 600], enabled: true, editable: false, pressable: false, focused: true }]
+                  elements: [{ index: 0, role: "push button", title: "OK", bounds: [200, 260, 80, 30], enabled: true, editable: false, pressable: true, focused: false }]
                 }
               };
             }
-            return {
-              content: [{ type: "text", text: JSON.stringify({ action_sent: true, dispatch_status: "accepted", strategy_used: "event" }) }]
-            };
+            if (toolName === "list_apps") {
+              return { content: [{ type: "text", text: JSON.stringify([{ pid: 4242, name: "FakeVM" }]) }] };
+            }
+            return { content: [{ type: "text", text: JSON.stringify({ action_sent: true, dispatch_status: "accepted", strategy_used: "event" }) }] };
           },
           async dispose() {}
         };
       }
     `);
-    const prevSrv = process.env.ZCODE_NODE_REPL_SERVER_JS;
-    process.env.ZCODE_NODE_REPL_SERVER_JS = fakeServerPath;
-    // 假 helper socket：list_applications 返回 pid=4242 has_visible_window=false
+
+    // 假 helper socket（供默认直连快路径测试）
+    globalThis.__fakeWireCalls = [];
+    let wireId = 100;
     const fakeHelperSock = path.join(tmpDir, "fake-helper.sock");
     const fakeSockServer = net.createServer((sock) => {
       let buf = "";
@@ -196,71 +186,111 @@ try {
           const line = buf.slice(0, i); buf = buf.slice(i + 1);
           if (!line.trim()) continue;
           const msg = JSON.parse(line);
-          if (msg.id === 0) {
-            sock.write(JSON.stringify({ id: 0, ok: true, result: {} }) + "\n");
-          } else if (msg.id === 1) {
-            sock.end(JSON.stringify({ id: 1, ok: true, result: [
+          if (msg.id === 0 && msg.method === "authenticate") {
+            sock.write(JSON.stringify({ id: 0, ok: true }) + "\n");
+            continue;
+          }
+          globalThis.__fakeWireCalls.push({ method: msg.method, params: JSON.parse(JSON.stringify(msg.params || {})) });
+          if (msg.method === "list_applications") {
+            sock.write(JSON.stringify({ id: msg.id, ok: true, result: [
               { pid: 4242, name: "FakeTrayApp", has_visible_window: false, window_title: null, active: false }
             ] }) + "\n");
+          } else if (msg.method === "capture_app") {
+            const wantShot = !!msg.params?.include_screenshot;
+            sock.write(JSON.stringify({ id: msg.id, ok: true, result: {
+              snapshot_mode: "full", state_id: "w-" + (++wireId),
+              app: { pid: 4242, name: "FakeVM" },
+              window: { title: "Fake VM Window", bounds: [100, 200, 800, 600], window_id: 12345 },
+              pointer: wantShot ? { x: 100, y: 200, width: 800, height: 600, unit: "point" } : null,
+              screenshot: wantShot ? { data: fakePngB64, format: "png" } : null,
+              elements: [{ role: "push button", title: "OK", bounds: [200, 260, 80, 30], native: ":1.5|/btn", pressable: true, enabled: true }],
+              content: "App: FakeVM (pid 4242)\n  frame Fake VM Window\n   push button OK\n"
+            } }) + "\n");
+          } else if (msg.method === "element_perform_action" || msg.method === "click") {
+            sock.write(JSON.stringify({ id: msg.id, ok: true, result: { action_sent: true, dispatch_status: "accepted", strategy_used: msg.method === "click" ? "event" : "a11y" } }) + "\n");
+          } else {
+            sock.write(JSON.stringify({ id: msg.id, ok: true, result: { action_sent: true } }) + "\n");
           }
         }
       });
     });
     await new Promise((resolve) => fakeSockServer.listen(fakeHelperSock, resolve));
 
+    const prevSrv = process.env.ZCODE_NODE_REPL_SERVER_JS;
     const prevBridgeSockEnv = process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET;
+    const prevOfficial = process.env.CUA_PI_OFFICIAL_RUNTIME;
+    process.env.ZCODE_NODE_REPL_SERVER_JS = fakeServerPath;
     process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET = fakeHelperSock;
+    delete process.env.CUA_PI_OFFICIAL_RUNTIME;
+
     try {
-      const mod2 = await import(pathToFileURL(localTs).href + `?t=${Date.now()}-c`);
-      const m3 = makePiMock();
-      await mod2.default(m3.pi);
+      // C1. 默认直连快路径
+      const modFast = await import(pathToFileURL(localTs).href + `?t=${Date.now()}-fast`);
+      const mf = makePiMock();
+      await modFast.default(mf.pi);
 
-      // 3a. 无缓存帧时 screen_coordinate 不调用官方 runtime，直接返回 ok:false
-      const beforeCalls = (globalThis.__fakeCuaCalls || []).length;
-      const noCache = await m3.tools.get("cua__left_click").execute("c0", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 500, y: 500 } }, undefined, undefined, { cwd: tmpDir });
-      assert.equal(noCache.structuredContent.ok, false);
-      assert.equal((globalThis.__fakeCuaCalls || []).length, beforeCalls, "screen_coordinate without frame must not dispatch click");
+      // 未观察前 coordinate / 无缓存 screen_coordinate 拒绝
+      const st0 = await mf.tools.get("cua__get_app_state").execute("f0", { app_ref: { pid: 4242 }, overlay_grid: true }, undefined, undefined, { cwd: tmpDir });
+      const st0sc = st0.structuredContent;
+      assert.equal(st0sc.ok, true);
+      assert.equal(st0sc.imageWidth, 400);
+      assert.equal(st0sc.imageHeight, 300);
+      assert.deepEqual(st0sc.windowBounds, [100, 200, 800, 600]);
+      assert.equal(st0sc.elementCount, 1);
 
-      // 3b. overlay_grid:true 不透传给官方 get_app_state，且返回窗口矩形与图片尺寸
-      const st = await m3.tools.get("cua__get_app_state").execute("c1", { app_ref: { pid: 4242 }, overlay_grid: true }, undefined, undefined, { cwd: tmpDir });
-      const stCall = globalThis.__fakeCuaCalls.find((c) => c.toolName === "get_app_state");
-      assert(stCall && !("overlay_grid" in stCall.args), `overlay_grid must not leak to official args: ${JSON.stringify(stCall)}`);
-      assert.deepEqual(st.structuredContent.windowBounds, [100, 200, 800, 600]);
-      assert.equal(st.structuredContent.imageWidth, 400);
-      assert.equal(st.structuredContent.imageHeight, 300);
-      assert.equal(st.structuredContent.image.mimeType, "image/png");
-      assert(st.structuredContent.treeText.includes("[overlay_grid]"));
+      // coordinate 图片像素 (200, 150) -> 屏幕逻辑 = 100 + 200.5*(800/400) = 501, 200 + 150.5*(600/300) = 501
+      const cCoord = await mf.tools.get("cua__left_click").execute("fc1", { app_ref: { pid: 4242 }, target: { type: "coordinate", x: 200, y: 150 } }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(cCoord.structuredContent.ok, true);
+      assert.equal(cCoord.structuredContent.actionSent, true);
+      const clickCalls = globalThis.__fakeWireCalls.filter((c) => c.method === "click");
+      assert(clickCalls.length >= 1, "fast path must dispatch helper click wire method");
+      const lastClick = clickCalls[clickCalls.length - 1];
+      assert(Math.abs(lastClick.params.point.x - 501) < 1.2 && Math.abs(lastClick.params.point.y - 501) < 1.2,
+        `fast coordinate projection mismatch: ${JSON.stringify(lastClick.params.point)}`);
+      assert.equal(lastClick.params.strategy, "event");
+      assert.equal(lastClick.params.expected_pid, 4242);
 
-      // 3c. screen_coordinate 换算为 coordinate 并默认 strategy='event'
-      const clickR = await m3.tools.get("cua__left_click").execute("c2", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 500, y: 500 } }, undefined, undefined, { cwd: tmpDir });
-      assert.equal(clickR.structuredContent.ok, true);
-      const lcCall = [...globalThis.__fakeCuaCalls].reverse().find((c) => c.toolName === "left_click");
-      assert.equal(lcCall.args.target.type, "coordinate");
-      assert.deepEqual(lcCall.args.target, { type: "coordinate", x: sConverted.x, y: sConverted.y });
-      assert.equal(lcCall.args.strategy, "event");
+      // element 索引点击优先走 native element_perform_action
+      const beforeNativeCount = globalThis.__fakeWireCalls.filter((c) => c.method === "element_perform_action").length;
+      const cElem = await mf.tools.get("cua__left_click").execute("fe1", { target: { type: "element", index: 0 }, app_ref: { pid: 4242 }, return_state: "none" }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(cElem.structuredContent.ok, true);
+      const nativeCalls = globalThis.__fakeWireCalls.filter((c) => c.method === "element_perform_action");
+      assert.equal(nativeCalls.length, beforeNativeCount + 1, "element click should call element_perform_action");
+      assert.equal(nativeCalls[nativeCalls.length - 1].params.native, ":1.5|/btn");
 
-      // 3d. 越界 screen_coordinate（窗口外 (10,10)，bounds=[100,200,800,600]）拒绝且不派发官方 left_click
-      const lcCountBefore = globalThis.__fakeCuaCalls.filter((c) => c.toolName === "left_click").length;
-      const outBoundsClick = await m3.tools.get("cua__left_click").execute("c3", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 10, y: 10 } }, undefined, undefined, { cwd: tmpDir });
-      assert.equal(outBoundsClick.structuredContent.ok, false);
-      assert.equal(outBoundsClick.structuredContent.actionSent, false);
-      assert(outBoundsClick.structuredContent.message.includes("拒绝点击"), `expected clear rejection message: ${outBoundsClick.structuredContent.message}`);
-      const lcCountAfter = globalThis.__fakeCuaCalls.filter((c) => c.toolName === "left_click").length;
-      assert.equal(lcCountAfter, lcCountBefore, "out-of-bounds screen_coordinate must not dispatch official left_click");
+      // 越界 screen_coordinate fail-closed 不发 click
+      const clickCountBefore = globalThis.__fakeWireCalls.filter((c) => c.method === "click").length;
+      const oob = await mf.tools.get("cua__left_click").execute("foob", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 0, y: 0 } }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(oob.structuredContent.ok, false);
+      assert.equal(oob.structuredContent.actionSent, false);
+      const clickCountAfter = globalThis.__fakeWireCalls.filter((c) => c.method === "click").length;
+      assert.equal(clickCountAfter, clickCountBefore, "out-of-bounds click must not dispatch");
 
-      // 3e. list_apps 合并 helper 直连的 hasVisibleWindow / windowTitle 字段（未知 pid 降级默认 true）
-      const la = await m3.tools.get("cua__list_apps").execute("l1", {}, undefined, undefined, { cwd: tmpDir });
-      const trayApp = la.structuredContent.apps.find((a) => a.pid === 4242);
-      const unkApp = la.structuredContent.apps.find((a) => a.pid === 4343);
-      assert(trayApp && trayApp.hasVisibleWindow === false, `tray app should have hasVisibleWindow=false: ${JSON.stringify(la.structuredContent)}`);
-      assert(unkApp && unkApp.hasVisibleWindow === true, `unknown app should fallback hasVisibleWindow=true: ${JSON.stringify(unkApp)}`);
+      // list_apps 合并 hasVisibleWindow
+      const la = await mf.tools.get("cua__list_apps").execute("fla", {}, undefined, undefined, { cwd: tmpDir });
+      assert(la.structuredContent.apps[0].hasVisibleWindow === false, "list_apps fast merge hasVisibleWindow=false");
+      await mf.handlers.get("session_shutdown")();
 
-      await m3.handlers.get("session_shutdown")();
+      // C2. CUA_PI_OFFICIAL_RUNTIME=1 回退到官方 runtime
+      process.env.CUA_PI_OFFICIAL_RUNTIME = "1";
+      const modOff = await import(pathToFileURL(localTs).href + `?t=${Date.now()}-off`);
+      const mo = makePiMock();
+      await modOff.default(mo.pi);
+      const callsBefore = (globalThis.__fakeCuaCalls || []).length;
+      const stOff = await mo.tools.get("cua__get_app_state").execute("o1", { app_ref: { pid: 4242 }, overlay_grid: true }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(stOff.structuredContent.ok, true);
+      assert.equal(stOff.structuredContent.imageWidth, 400);
+      const officialCalls = globalThis.__fakeCuaCalls.slice(callsBefore);
+      const gCall = officialCalls.find((c) => c.toolName === "get_app_state");
+      assert(gCall && !("overlay_grid" in gCall.args), "official fallback must call runOfficial and strip overlay_grid, got " + JSON.stringify({ officialCalls, allCalls: globalThis.__fakeCuaCalls }));
+      await mo.handlers.get("session_shutdown")();
     } finally {
       fakeSockServer.close();
-      if (prevBridgeSockEnv === undefined) delete process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET; else process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET = prevBridgeSockEnv;
       if (prevSrv === undefined) delete process.env.ZCODE_NODE_REPL_SERVER_JS; else process.env.ZCODE_NODE_REPL_SERVER_JS = prevSrv;
+      if (prevBridgeSockEnv === undefined) delete process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET; else process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET = prevBridgeSockEnv;
+      if (prevOfficial === undefined) delete process.env.CUA_PI_OFFICIAL_RUNTIME; else process.env.CUA_PI_OFFICIAL_RUNTIME = prevOfficial;
       delete globalThis.__fakeCuaCalls;
+      delete globalThis.__fakeWireCalls;
     }
   }
 

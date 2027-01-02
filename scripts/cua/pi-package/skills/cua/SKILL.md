@@ -12,7 +12,7 @@ description: 本机 Linux 桌面控制技能。当用户要求操作桌面应用
 - `left_click({ target, app_ref?, strategy?, return_state? })` → `target` 支持 `{type:"element", index}`、`{type:"coordinate", x, y}`（**图片像素坐标**，范围 `0..imageWidth-1`，默认 `strategy:"event"`）、`{type:"screen_coordinate", x, y}`（**屏幕逻辑坐标**，如 `bounds` 中心，自动换算为图片坐标）
 - `type_text({ text, app_ref?, return_state? })` → 同上（支持中文）
 - `press_key({ text, app_ref?, return_state?, allow_quit? })` → 同上（`ctrl+q`/`alt+f4` 默认拒绝，返回 `ok:false` 而不抛异常）
-- `act_batch({ steps, app_ref? })` → `{ ok, completedSteps, totalSteps, steps, errorCode, errorMessage }`
+- `act_batch({ steps, app_ref?, return_state? })` → `{ ok, completedSteps, totalSteps, steps, errorCode, errorMessage }`（传 `return_state: "compact"` 或 `"full"` 可在批结束后同一次调用直接带回末尾 `elements`/`treeText`，`full` 还含 `image`，省去再单独调 `get_app_state`）
 - `ink({ cmd, ... })` → 本地画屏标注（`box`/`arrow`/`label`/`clear`），鼠标穿透
 
 ## 编排规则（在 codemode 脚本内）

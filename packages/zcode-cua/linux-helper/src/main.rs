@@ -16,6 +16,7 @@
 
 mod kwin;
 mod kwin_bridge;
+mod pngcrop;
 mod portal;
 mod snapdiff;
 mod takeover;
@@ -140,7 +141,7 @@ fn now_unix_ms() -> u64 {
 async fn ensure_atspi_enabled() {
     let now = now_unix_ms();
     let last = LAST_ATSPI_ENSURE_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now >= last && now - last < 10_000 {
+    if now >= last && now - last < 60_000 {
         return;
     }
     LAST_ATSPI_ENSURE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -320,6 +321,20 @@ async fn walk(
     offset: (f64, f64),
     ctx: &mut WalkCtx,
 ) {
+    walk_inner(conn, bname, path, depth, owner_pid, win_bounds, offset, ctx, true).await;
+}
+
+async fn walk_inner(
+    conn: &Conn,
+    bname: &str,
+    path: &str,
+    depth: usize,
+    owner_pid: i64,
+    win_bounds: (i32, i32, i32, i32),
+    offset: (f64, f64),
+    ctx: &mut WalkCtx,
+    parallel_children: bool,
+) {
     if ctx.elements.len() >= MAX_ELEMENTS {
         return;
     }
@@ -359,14 +374,13 @@ async fn walk(
             return;
         }
         if let Some(Ok(kids)) = timed(ap.get_children()).await {
-            for k in kids {
+            let mut specs = Vec::with_capacity(kids.len());
+            for k in &kids {
                 let kn = k.name().map(|x| x.to_string()).unwrap_or_default();
-                let kp = k.path().to_string();
-                if kn.is_empty() {
-                    continue;
-                }
-                Box::pin(walk(conn, &kn, &kp, depth, owner_pid, win_bounds, offset, ctx)).await;
+                if kn.is_empty() { continue; }
+                specs.push((kn, k.path().to_string()));
             }
+            run_children(conn, specs, depth, owner_pid, win_bounds, offset, ctx, parallel_children).await;
         }
         return;
     }
@@ -465,32 +479,68 @@ async fn walk(
     }
     let kids_opt = timed(ap.get_children()).await;
     if let Some(Ok(kids)) = kids_opt {
-        for k in kids {
+        let mut specs = Vec::with_capacity(kids.len());
+        for k in &kids {
             let kn = k.name().map(|x| x.to_string()).unwrap_or_default();
-            let kp = k.path().to_string();
-            if kn.is_empty() {
-                continue;
+            if kn.is_empty() { continue; }
+            specs.push((kn, k.path().to_string()));
+        }
+        run_children(conn, specs, depth + 1, owner_pid, win_bounds, offset, ctx, parallel_children).await;
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+async fn run_children(
+    conn: &Conn,
+    child_specs: Vec<(String, String)>,
+    child_depth: usize,
+    owner_pid: i64,
+    win_bounds: (i32, i32, i32, i32),
+    offset: (f64, f64),
+    ctx: &mut WalkCtx,
+    parallel: bool,
+) {
+    if !parallel || child_specs.len() <= 1 {
+        for (bname_c, path_c) in child_specs {
+            if ctx.elements.len() >= MAX_ELEMENTS { break; }
+            Box::pin(walk_inner(conn, &bname_c, &path_c, child_depth, owner_pid, win_bounds, offset, ctx, parallel)).await;
+        }
+        return;
+    }
+    // 浅层并发：每个子任务在独立局部 WalkCtx 上顺序采集（子任务内 parallel=false 不再嵌套并发），
+    // 在当前任务内用 poll_fn 同时驱动多个子 future 推进，不跨线程、无 Send 要求、无跨层信号量死锁。
+    // 每 8 个子任务一批限流，结果按原 child_specs 顺序合并，保证元素索引顺序完全不变。
+    for chunk in child_specs.chunks(8) {
+        if ctx.elements.len() >= MAX_ELEMENTS { break; }
+        let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = WalkCtx> + '_>>> = chunk
+            .iter()
+            .map(|(b, p)| {
+                Box::pin(async move {
+                    let mut sub = WalkCtx { elements: Vec::new(), lines: Vec::new() };
+                    walk_inner(conn, b, p, child_depth, owner_pid, win_bounds, offset, &mut sub, parallel).await;
+                    sub
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = WalkCtx> + '_>>
+            })
+            .collect();
+        let mut done: Vec<Option<WalkCtx>> = (0..futs.len()).map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut all_done = true;
+            for i in 0..futs.len() {
+                if done[i].is_none() {
+                    match futs[i].as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => { done[i] = Some(v); }
+                        std::task::Poll::Pending => { all_done = false; }
+                    }
+                }
             }
-            // 子元素 bus name 应与父相同；保守沿用父 bname（AT-SPI 树同属一个应用连接）
-            let child_bname = if kn.is_empty() { bname } else { &kn };
-            let _ = child_bname;
-            let use_bname = k.name().map(|x| x.to_string()).unwrap_or_default();
-            let use_bname = if use_bname.is_empty() {
-                bname.to_string()
-            } else {
-                use_bname
-            };
-            Box::pin(walk(
-                conn,
-                &use_bname,
-                &kp,
-                depth + 1,
-                owner_pid,
-                win_bounds,
-                offset,
-                ctx,
-            ))
-            .await;
+            if all_done { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        for sub in done.into_iter().flatten() {
+            if ctx.elements.len() >= MAX_ELEMENTS { break; }
+            ctx.elements.extend(sub.elements);
+            ctx.lines.extend(sub.lines);
         }
     }
 }
@@ -550,61 +600,9 @@ async fn find_window(conn: &Conn, app: &App) -> (Value, Value) {
     (wtitle, wbounds)
 }
 
-/// 用 GStreamer 在本地裁剪一张 PNG（不经过 portal，不重建会话）。
-/// crop = (left, top, right, bottom)，单位是 raster 像素。
+/// 纯内存 PNG 裁剪（不经过 portal、不启动 gst 子进程、不写临时文件）。
 fn crop_png(png: &[u8], crop: (i32, i32, i32, i32)) -> Result<Vec<u8>, String> {
-    let (l, t, r, b) = crop;
-    if l <= 0 && t <= 0 && r <= 0 && b <= 0 {
-        return Ok(png.to_vec());
-    }
-    let uniq = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("zcode-cua-crop-in-{uniq}.png"));
-    let dst = dir.join(format!("zcode-cua-crop-out-{uniq}.png"));
-    std::fs::write(&src, png).map_err(|e| format!("write temp png: {e}"))?;
-    let out = std::process::Command::new("gst-launch-1.0")
-        // 注意：gst-launch-1.0 的元素名与属性必须是**独立 argv**。合并成
-        // "filesrc location=x" 一个参数会让它报 "错误管道: 语法错误"——shell 里能跑
-        // 是因为 shell 先分词了，Command::args 不会。
-        .args([
-            "-q",
-            "filesrc",
-            &format!("location={}", src.display()),
-            "!",
-            "pngdec",
-            "!",
-            "videocrop",
-            &format!("left={l}"),
-            &format!("top={t}"),
-            &format!("right={r}"),
-            &format!("bottom={b}"),
-            "!",
-            "pngenc",
-            "!",
-            "filesink",
-            &format!("location={}", dst.display()),
-        ])
-        .output()
-        .map_err(|e| format!("spawn gst-launch-1.0 (crop): {e}"))?;
-    let res = if out.status.success() {
-        std::fs::read(&dst).map_err(|e| format!("read cropped png: {e}"))
-    } else {
-        Err(format!(
-            "gst crop failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    };
-    let _ = std::fs::remove_file(&src);
-    let _ = std::fs::remove_file(&dst);
-    res
+    pngcrop::crop_png(png, crop)
 }
 
 async fn capture_app(
@@ -698,7 +696,39 @@ async fn capture_app(
     if include_screenshot {
         // 整屏抓帧 + 裁剪必须先确保目标窗口真的可见（见 kwin::raise_window_for_capture
         // 的注释：被遮挡时剪出来的是遮挡者）。截图后只复位 keepAbove，不动焦点。
-        let raised = kwin::raise_window_for_capture(a.pid).await;
+        // 判断目标窗口上方是否有其它应用的非最小化窗口遮挡（all_geoms 从顶到底排列）：
+        // 完全无遮挡时跳过 raise/restore 两次一次性脚本与 keepAbove 抖动。
+        let target_client = all_geoms
+            .iter()
+            .find(|g| g.pid == a.pid && (kwin_geom.map(|kg| kg.client.0 == g.client.0 && kg.client.1 == g.client.1).unwrap_or(true)))
+            .map(|g| g.client)
+            .unwrap_or((
+                wbounds[0].as_f64().unwrap_or(0.0),
+                wbounds[1].as_f64().unwrap_or(0.0),
+                wbounds[2].as_f64().unwrap_or(0.0),
+                wbounds[3].as_f64().unwrap_or(0.0),
+            ));
+        let rects_overlap = |a_r: (f64, f64, f64, f64), b_r: (f64, f64, f64, f64)| {
+            a_r.0 < b_r.0 + b_r.2 && a_r.0 + a_r.2 > b_r.0 && a_r.1 < b_r.1 + b_r.3 && a_r.1 + a_r.3 > b_r.1
+        };
+        let mut occluded = false;
+        // 按索引顺序精确判定：排在我们目标窗口「之前」的其他 pid 窗口才算上方遮挡者。
+        if let Some(my_idx) = all_geoms.iter().position(|g| g.pid == a.pid && (g.client.0 - target_client.0).abs() < 0.01) {
+            for w in all_geoms.iter().take(my_idx) {
+                if w.pid != a.pid && !w.minimized && rects_overlap(w.client, target_client) {
+                    occluded = true;
+                    break;
+                }
+            }
+        } else {
+            // 缓存里找不到目标窗口几何时保守沿用原抬升行为
+            occluded = true;
+        }
+        let raised = if occluded {
+            kwin::raise_window_for_capture(a.pid).await
+        } else {
+            Some(false)
+        };
         let frame_result = capture_window_frame(a.pid, &all_geoms, wbounds.clone()).await;
         if raised == Some(true) {
             kwin::restore_after_capture(a.pid).await;
@@ -1446,9 +1476,22 @@ async fn focus_app_for_input(
             false,
         ));
     };
+    let is_focused = |geoms: &[kwin::WindowGeometry]| {
+        geoms.iter().any(|g| g.pid == pid && g.focused && !g.minimized)
+    };
+    if is_focused(&kwin::list_window_geometries().await) {
+        return Ok(pid);
+    }
     match kwin::activate_window_by_pid(pid).await {
         Some(true) => {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            // 轮询 KWin 几何缓存确认焦点到位即提前返回（桥缓存防抖 50ms 内刷新），上限 150ms 到点放行。
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_millis(150) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if is_focused(&kwin::list_window_geometries().await) {
+                    break;
+                }
+            }
             Ok(pid)
         }
         Some(false) => Err(fail(
@@ -1670,7 +1713,14 @@ async fn do_click_step(ac: &AccessibilityConnection, params: &Value) -> Value {
                     let top_pid = kwin::top_pid_at(x, y, &geoms);
                     if top_pid != Some(exp) {
                         let _ = kwin::activate_window_by_pid(exp).await;
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        let t0 = std::time::Instant::now();
+                        while t0.elapsed() < Duration::from_millis(200) {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            geoms = kwin::list_window_geometries().await;
+                            if kwin::top_pid_at(x, y, &geoms) == Some(exp) {
+                                break;
+                            }
+                        }
                         geoms = kwin::list_window_geometries().await;
                         let top_after = kwin::top_pid_at(x, y, &geoms);
                         if top_after != Some(exp) {
@@ -1683,7 +1733,14 @@ async fn do_click_step(ac: &AccessibilityConnection, params: &Value) -> Value {
                     }
                 }
             }
-            let _ = kwin::activate_window_at(x, y).await;
+            let need_activate = {
+                let top_pid = kwin::top_pid_at(x, y, &geoms);
+                let active_pid = geoms.iter().find(|g| g.focused).map(|g| g.pid);
+                !matches!((top_pid, active_pid), (Some(tp), Some(ap)) if tp == ap)
+            };
+            if need_activate {
+                let _ = kwin::activate_window_at(x, y).await;
+            }
             match portal::click(x, y, button, clicks, modifiers).await {
                 Ok(()) => json!({"ok": true, "result": {"action_sent": true, "dispatch_status": "accepted", "strategy_used": "event"}}),
                 Err(e) => fail("action_unavailable", &format!("click: {e}"), false),
@@ -2283,15 +2340,7 @@ fn main() {
                 }
             };
             rt.block_on(async move {
-                let ac = match AccessibilityConnection::new().await {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!("cannot connect a11y bus: {e}");
-                        return;
-                    }
-                };
-                ensure_atspi_enabled().await;
-                let _ = handle_conn(stream, ac).await;
+                let _ = handle_conn(stream).await;
             });
         });
     }
@@ -2332,13 +2381,13 @@ impl Drop for ConnPermit {
 
 async fn handle_conn(
     stream: std::os::unix::net::UnixStream,
-    ac: AccessibilityConnection,
 ) -> std::io::Result<()> {
     // 空闲连接读超时 120s：只作用于等待下一行请求的时间，不影响正在执行的 dispatch。
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut writer = stream.try_clone()?;
     let reader = BufReader::new(stream);
     let mut authed = false;
+    let mut ac_lazy: Option<AccessibilityConnection> = None;
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
@@ -2394,8 +2443,23 @@ async fn handle_conn(
                 "details": {"action_sent": false}
             }})
         } else {
-            let r = dispatch(&method, &params, &ac).await;
-            normalize_wire_response(r)
+            if ac_lazy.is_none() {
+                if let Ok(a) = AccessibilityConnection::new().await {
+                    ensure_atspi_enabled().await;
+                    ac_lazy = Some(a);
+                }
+            }
+            match ac_lazy.as_ref() {
+                Some(ac) => {
+                    let r = dispatch(&method, &params, ac).await;
+                    normalize_wire_response(r)
+                }
+                None => json!({"ok": false, "error": {
+                    "message": "cannot connect a11y bus",
+                    "code": "action_unavailable",
+                    "details": {"action_sent": false}
+                }}),
+            }
         };
         let mut resp = resp;
         if let Some(o) = resp.as_object_mut() {
