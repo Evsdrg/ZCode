@@ -28,6 +28,8 @@ pub struct WindowGeometry {
     pub minimized: bool,
     /// 是否为当前 KWin 活跃窗口（`w.active`）。
     pub focused: bool,
+    /// KWin internalId（QUuid 字符串），用于生成跨标题变化稳定的数字 window_id。
+    pub internal_id: String,
 }
 
 fn run_script_sync(script: &str, marker: &str) -> Vec<String> {
@@ -188,7 +190,7 @@ fn new_marker(tag: &str) -> String {
 }
 
 /// 读取所有 KWin 顶层普通窗口的真实几何。非 KWin 环境返回空 Vec。
-/// 顺序与 `workspace.stackingOrder` 一致（从顶层到底层）。
+/// 返回顺序为【从顶到底】（注意 KWin workspace.stackingOrder 原生顺序是从底到顶，这里反转后再返回）。
 pub async fn list_window_geometries() -> Vec<WindowGeometry> {
     let marker = new_marker("GEOM");
     let script = format!(
@@ -203,11 +205,14 @@ for (var i = 0; i < ws.length; i++) {{
           w.pid + "\u0001" +
           f.x + "," + f.y + "," + f.width + "," + f.height + "\u0001" +
           c.x + "," + c.y + "," + c.width + "," + c.height + "\u0001" +
-          (w.minimized ? "1" : "0") + "\u0001" + (w.active ? "1" : "0"));
+          (w.minimized ? "1" : "0") + "\u0001" + (w.active ? "1" : "0") + "\u0001" + (w.internalId ? w.internalId.toString() : ""));
 }}"#
     );
     let lines = run_script_collect(&script, &marker).await;
-    parse_window_geometries(&lines)
+    let mut geoms = parse_window_geometries(&lines);
+    // KWin stackingOrder 是从底到顶；统一反转为从顶到底供 top_pid_at / list_windows 使用。
+    geoms.reverse();
+    geoms
 }
 
 pub(crate) fn parse_window_geometries(lines: &[String]) -> Vec<WindowGeometry> {
@@ -221,7 +226,7 @@ pub(crate) fn parse_window_geometries(lines: &[String]) -> Vec<WindowGeometry> {
     let mut out = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split('\u{1}').collect();
-        if parts.len() != 7 {
+        if parts.len() < 7 {
             continue;
         }
         // 排除本地 Overlay Ink 画屏层：它是全屏鼠标穿透的透明窗口，不应被视为遮挡者。
@@ -238,6 +243,7 @@ pub(crate) fn parse_window_geometries(lines: &[String]) -> Vec<WindowGeometry> {
                 client,
                 minimized: parts[5].trim() == "1",
                 focused: parts[6].trim() == "1",
+                internal_id: parts.get(7).map(|s| s.trim().to_string()).unwrap_or_default(),
             });
         }
     }
@@ -268,7 +274,7 @@ pub async fn activate_window_at(x: f64, y: f64) -> Option<bool> {
     let script = format!(
         r#"var target = null;
 var ws = workspace.stackingOrder;
-for (var i = 0; i < ws.length; i++) {{
+for (var i = ws.length - 1; i >= 0; i--) {{
     var w = ws[i];
     if (!w.normalWindow) continue;
     var g = w.frameGeometry;
@@ -283,7 +289,7 @@ if (!target) {{
 }} else if (target === workspace.activeWindow) {{
     print("{marker}WASACTIVE");
 }} else {{
-    workspace.activeWindow = target;
+    workspace.raiseWindow(target);
     print("{marker}ACTIVATED");
 }}"#
     );
@@ -303,6 +309,8 @@ if (!target) {{
 /// 按 pid 激活该进程的顶层窗口（键盘/文本定向输入前确保焦点在目标应用）。
 pub async fn activate_window_by_pid(pid: i64) -> Option<bool> {
     let marker = new_marker("PID");
+    // KWin 6 下 workspace.activeWindow = target 赋值被防焦点窃取拦截（no-op），
+    // 而 workspace.raiseWindow(target) 能可靠抬升层叠；XWayland 键盘焦点再由 xdotool 补足。
     let script = format!(
         r#"var target = null;
 var ws = workspace.stackingOrder;
@@ -315,21 +323,51 @@ for (var i = 0; i < ws.length; i++) {{
 }}
 if (!target) {{
     print("{marker}NOTFOUND");
-}} else if (target === workspace.activeWindow) {{
-    print("{marker}WASACTIVE");
 }} else {{
-    workspace.activeWindow = target;
-    print("{marker}ACTIVATED");
+    if (target.minimized) target.minimized = false;
+    workspace.raiseWindow(target);
+    print("{marker}" + (target.active ? "ACTIVE" : "RAISED"));
 }}"#
     );
     let lines = run_script_collect(&script, &marker).await;
+    let mut found = false;
+    let mut already_active = false;
     for line in lines {
         let v = line.trim();
-        if !v.is_empty() {
-            return Some(v != "NOTFOUND");
+        if v == "NOTFOUND" {
+            return Some(false);
+        } else if v == "ACTIVE" {
+            found = true;
+            already_active = true;
+            break;
+        } else if v == "RAISED" {
+            found = true;
+            break;
         }
     }
-    None
+    if !found {
+        return Some(false);
+    }
+    if !already_active && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        // 非阻塞 windowactivate（不加 --sync 避免 D-Bus 脚本环境偶发等待超时）；
+        // 上层调用方（focus_app_for_input / click 前置）随后会等待 120~150ms 再复核或发键。
+        if let Ok(out) = std::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
+            .output()
+        {
+            let first_xid = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                .map(|s| s.to_string());
+            if let Some(xid) = first_xid {
+                let _ = std::process::Command::new("xdotool")
+                    .args(["windowactivate", &xid])
+                    .output();
+            }
+        }
+    }
+    Some(true)
 }
 
 /// 临时把指定 pid 的窗口抬到最前并激活，返回是否执行了抬升。
@@ -396,6 +434,15 @@ mod tests {
         assert_eq!(geoms[1].client, (0.0, 30.0, 640.0, 450.0));
         assert!(geoms[1].minimized);
         assert!(!geoms[1].focused);
+        assert_eq!(geoms[0].internal_id, "");
+
+        // 第 8 列 KWin internalId 存在时被解析（spec 第 28 节）
+        let with_id = vec![
+            format!("kwrite{sep}doc{sep}77{sep}0,0,100,100{sep}0,0,100,100{sep}0{sep}1{sep}{{uuid-123}}", sep = "\u{1}")
+        ];
+        let g2 = parse_window_geometries(&with_id);
+        assert_eq!(g2.len(), 1);
+        assert_eq!(g2[0].internal_id, "{uuid-123}");
     }
 
     #[test]

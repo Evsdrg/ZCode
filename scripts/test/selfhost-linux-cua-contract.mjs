@@ -254,6 +254,28 @@ async function main() {
     assert(byId[2].result && typeof byId[2].result.screen_recording === "string",
       `permission_status missing screen_recording state`);
     // capture_app 找不到 pid 返回规范错误信封（客户端 isValidErrorEnvelope 通过即可）
+    assert(byId[18].ok === false && byId[18].error.code === "element_unavailable",
+      `capture_app nonexistent pid must fail element_unavailable, got ${JSON.stringify(byId[18])}`);
+
+    // 4d. 列表与目标解析一致性契约（spec 第 28 节：list_applications 列出的存活 pid，application_info 必须能解析，不得出现 KWin 合并导致的假 not found）
+    assert(Array.isArray(byId[4].result.items) && byId[4].result.items.every((w) => Number.isSafeInteger(w.window_id) && w.window_id > 0),
+      `list_windows items must carry positive integer window_id, got ${JSON.stringify(byId[4].result.items).slice(0, 400)}`);
+    const liveItems = byId[3].result.filter((a) => Number.isSafeInteger(a.pid) && a.pid > 0).slice(0, 12);
+    if (liveItems.length > 0) {
+      const aiResults = await runSession([
+        { id: 0, method: "authenticate", params: { clientApiVersion: 3 } },
+        ...liveItems.map((a, i) => ({ id: i + 1, method: "application_info", params: { app_ref: { pid: a.pid } } })),
+      ], { timeoutMs: 15000 });
+      liveItems.forEach((a, i) => {
+        const rep = aiResults[i + 1].reply;
+        let alive = false;
+        try { process.kill(a.pid, 0); alive = true; } catch { alive = false; }
+        if (alive) {
+          assert(rep.ok === true && rep.result?.pid === a.pid,
+            `application_info failed for listed live pid=${a.pid} (${a.name}): ${JSON.stringify(rep)}`);
+        }
+      });
+    }
     console.log("PASS 4: 全部客户端 wire 方法与 act_batch 契约验证通过（press_key/type_text/*_to_app/act_batch 均已实现且参数错误零事件发出）");
     console.log("ALL CONTRACT CHECKS PASSED");
   } finally {

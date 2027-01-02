@@ -122,6 +122,100 @@ async fn list_apps(ac: &AccessibilityConnection) -> Result<Vec<App>, String> {
     Ok(out)
 }
 
+/// 确保 AT-SPI 全局开关 `org.a11y.Status.IsEnabled` 为 true（spec 第 28 节）。
+/// KDE Wayland 会话里 at-spi2-registryd 的 IsEnabled 默认是 false（即使 gsettings=true），
+/// 导致 Qt5/Qt6 内置 bridge 不注册控件树（VirtualBox / Telegram 等完全不出现在 AT-SPI 中）。
+/// 每次调用按 10 秒节流；若发现关闭则置 true 并等 400ms 供运行中的 Qt 应用动态注册。
+/// 注意：helper 每个客户端连接独立 tokio runtime，因此不缓存跨 runtime 的 session bus Connection。
+static LAST_ATSPI_ENSURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn ensure_atspi_enabled() {
+    let now = now_unix_ms();
+    let last = LAST_ATSPI_ENSURE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now >= last && now - last < 10_000 {
+        return;
+    }
+    LAST_ATSPI_ENSURE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+
+    let check = async {
+        let conn = atspi::zbus::Connection::session().await.ok()?;
+        let proxy = atspi::zbus::Proxy::new(
+            &conn,
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.a11y.Status",
+        )
+        .await
+        .ok()?;
+        let cur = proxy.get_property::<bool>("IsEnabled").await.ok();
+        if cur == Some(false) {
+            if proxy.set_property("IsEnabled", true).await.is_ok() {
+                return Some(true);
+            }
+        }
+        None
+    };
+
+    if let Ok(Some(true)) = tokio::time::timeout(Duration::from_millis(1500), check).await {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// 合并 AT-SPI 应用与 KWin 窗口几何为统一候选列表（AT-SPI 优先，KWin-only 窗口补 bname 为空的条目）。
+fn merge_candidate_apps(mut atspi_apps: Vec<App>, geoms: &[kwin::WindowGeometry]) -> Vec<App> {
+    for g in geoms {
+        if g.pid <= 0 || atspi_apps.iter().any(|a| a.pid == g.pid) {
+            continue;
+        }
+        let name = if !g.resource_class.trim().is_empty() {
+            g.resource_class.clone()
+        } else {
+            g.caption.clone()
+        };
+        atspi_apps.push(App {
+            bname: String::new(),
+            path: String::new(),
+            name,
+            pid: g.pid,
+        });
+    }
+    atspi_apps
+}
+
+async fn list_candidate_apps(
+    ac: &AccessibilityConnection,
+    geoms: &[kwin::WindowGeometry],
+) -> Result<Vec<App>, String> {
+    let atspi_apps = list_apps(ac).await.unwrap_or_default();
+    Ok(merge_candidate_apps(atspi_apps, geoms))
+}
+
+/// 稳定的正整数 window_id（1..=2^52，符合闭源 runtime Number.isSafeInteger && > 0 的约束）。
+fn stable_window_id(key: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    ((hash & ((1u64 << 52) - 1)) + 1) as i64
+}
+
+fn window_id_for_geom(g: &kwin::WindowGeometry) -> i64 {
+    let key = if !g.internal_id.trim().is_empty() {
+        g.internal_id.clone()
+    } else {
+        format!("{}:{}", g.pid, g.caption)
+    };
+    stable_window_id(&key)
+}
+
 async fn get_actions(conn: &Conn, bname: &str, path: &str) -> Vec<String> {
     let b = match ActionProxy::builder(conn)
         .cache_properties(atspi::zbus::proxy::CacheProperties::No)
@@ -496,6 +590,7 @@ fn crop_png(png: &[u8], crop: (i32, i32, i32, i32)) -> Result<Vec<u8>, String> {
 async fn capture_app(
     ac: &AccessibilityConnection,
     apps: &[App],
+    all_geoms: &[kwin::WindowGeometry],
     app_ref: &Value,
     include_screenshot: bool,
     force_full: bool,
@@ -503,39 +598,55 @@ async fn capture_app(
     let conn = ac.connection();
     let i = find_app(apps, app_ref).ok_or_else(|| "app not found".to_string())?;
     let a = &apps[i];
-    let (wtitle, wbounds) = find_window(conn, a).await;
-    let wb = (
-        wbounds[0].as_i64().unwrap_or(0) as i32,
-        wbounds[1].as_i64().unwrap_or(0) as i32,
-        wbounds[2].as_i64().unwrap_or(0) as i32,
-        wbounds[3].as_i64().unwrap_or(0) as i32,
-    );
+    let has_atspi = !a.bname.is_empty();
+    let (mut wtitle, mut wbounds) = if has_atspi {
+        find_window(conn, a).await
+    } else {
+        (Value::Null, json!([0, 0, 0, 0]))
+    };
     // 计算坐标偏移：用 KWin 的真实 clientGeometry 校正 AT-SPI 的窗口原点。
-    // 按 pid 匹配（resourceClass 与 AT-SPI app 名不一定同名），拿不到则不校正（offset=0）。
+    // 按 pid 匹配（优先当前聚焦的该 pid 窗口），拿不到或尺寸差异大时保持原值。
     let mut offset = (0.0f64, 0.0f64);
     let mut geom_source = "none";
-    let all_geoms = kwin::list_window_geometries().await;
-    if let Some(g) = all_geoms
+    let kwin_geom = all_geoms
         .iter()
-        .find(|g| g.pid == a.pid)
-    {
-        // AT-SPI 报的窗口 extents（若为 (0,0) 则视为局部坐标）
+        .find(|g| g.pid == a.pid && g.focused)
+        .or_else(|| all_geoms.iter().find(|g| g.pid == a.pid));
+    if let Some(g) = kwin_geom {
         let ax = wbounds[0].as_f64().unwrap_or(0.0);
         let ay = wbounds[1].as_f64().unwrap_or(0.0);
-        // 尺寸一致性校验：AT-SPI 窗口尺寸应等于 client 尺寸（容差 2px）
         let aw = wbounds[2].as_f64().unwrap_or(0.0);
         let ah = wbounds[3].as_f64().unwrap_or(0.0);
-        let size_ok = (aw - g.client.2).abs() <= 2.0 && (ah - g.client.3).abs() <= 2.0;
-        if size_ok {
-            offset = (g.client.0 - ax, g.client.1 - ay);
+        if !has_atspi || aw <= 0.0 || ah <= 0.0 {
+            // 无 AT-SPI 树（纯自绘 XWayland）或窗口尺寸缺失：直接用 KWin clientGeometry 作为窗口基准。
+            wbounds = json!([g.client.0, g.client.1, g.client.2, g.client.3]);
+            offset = (0.0, 0.0);
             geom_source = "kwin-client-geometry";
+            if wtitle.as_str().unwrap_or("").is_empty() {
+                wtitle = Value::String(g.caption.clone());
+            }
+        } else {
+            // 尺寸一致性校验：AT-SPI 窗口尺寸应等于 client 尺寸（容差 2px）
+            let size_ok = (aw - g.client.2).abs() <= 2.0 && (ah - g.client.3).abs() <= 2.0;
+            if size_ok {
+                offset = (g.client.0 - ax, g.client.1 - ay);
+                geom_source = "kwin-client-geometry";
+            }
         }
     }
     let mut ctx = WalkCtx {
         elements: Vec::new(),
         lines: Vec::new(),
     };
-    walk(conn, &a.bname, &a.path, 0, a.pid, wb, offset, &mut ctx).await;
+    if has_atspi {
+        let wb = (
+            wbounds[0].as_i64().unwrap_or(0) as i32,
+            wbounds[1].as_i64().unwrap_or(0) as i32,
+            wbounds[2].as_i64().unwrap_or(0) as i32,
+            wbounds[3].as_i64().unwrap_or(0) as i32,
+        );
+        walk(conn, &a.bname, &a.path, 0, a.pid, wb, offset, &mut ctx).await;
+    }
 
     // window.bounds 必须和 elements[].bounds 用**同一个坐标系**。
     // 闭源 node-repl-host 的 visibleElementCenter() 用 window.bounds 裁剪元素 bounds
@@ -628,9 +739,23 @@ async fn capture_app(
             "bundle_id": Value::Null, "pid": a.pid, "name": a.name,
             "aumid": Value::Null, "executable_path": Value::Null, "icon_png": Value::Null
         },
-        "window": {"title": wtitle, "bounds": corrected_wbounds, "window_id": Value::Null},
+        "window": {
+            "title": wtitle,
+            "bounds": corrected_wbounds,
+            "window_id": match kwin_geom {
+                Some(g) => json!(window_id_for_geom(g)),
+                None => Value::Null,
+            }
+        },
         "elements": ctx.elements,
-        "content": format!("App: {} (pid {})\n{}{}", a.name, a.pid, ctx.lines.join("\n"), advisory),
+        "content": format!(
+            "App: {} (pid {})\n{}{}{}",
+            a.name,
+            a.pid,
+            ctx.lines.join("\n"),
+            if has_atspi { "" } else { "\nNote: this window does not expose an AT-SPI accessibility tree; use screenshot coordinates to click or keyboard input to type." },
+            advisory
+        ),
     }))
 }
 
@@ -1278,7 +1403,8 @@ async fn resolve_app_ref_pid(ac: &AccessibilityConnection, app_ref: &Value) -> O
     if app_ref.get("name").is_none() && app_ref.get("bundle_id").is_none() {
         return None;
     }
-    let apps = list_apps(ac).await.ok()?;
+    let geoms = kwin::list_window_geometries().await;
+    let apps = list_candidate_apps(ac, &geoms).await.ok()?;
     find_app(&apps, app_ref).and_then(|i| {
         let pid = apps[i].pid;
         (pid > 0).then_some(pid)
@@ -1330,7 +1456,7 @@ fn build_kwin_windows(geoms: &[kwin::WindowGeometry], apps: &[App]) -> Vec<Value
         let (bx, by, bw, bh) = g.client;
         items.push(json!({
             "index": i,
-            "window_id": Value::Null,
+            "window_id": window_id_for_geom(g),
             "title": g.caption,
             "bounds": [bx, by, bw, bh],
             "main": g.focused || i == 0,
@@ -1695,7 +1821,9 @@ async fn do_act_batch_step(ac: &AccessibilityConnection, params: &Value) -> Valu
 
 async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) -> Value {
     match method {
-        "list_applications" => match list_apps(ac).await {
+        "list_applications" => {
+            ensure_atspi_enabled().await;
+            match list_apps(ac).await {
             Ok(apps) => {
                 // 优先以 KWin 真实窗口确定有哪些可操作应用及真实 active 状态，再合并其余 AT-SPI 应用。
                 let geoms = kwin::list_window_geometries().await;
@@ -1729,15 +1857,18 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
                 json!({"ok": true, "result": arr})
             }
             Err(e) => fail("action_unavailable", &format!("list_applications: {e}"), false),
-        },
+            }
+        }
         "capture_app" => {
+            ensure_atspi_enabled().await;
             let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
             let include_screenshot = params
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            match list_apps(ac).await {
-                Ok(apps) => match { let ff = params.get("force_full").and_then(|v| v.as_bool()).unwrap_or(false) || params.get("disable_diffing").and_then(|v| v.as_bool()).unwrap_or(false); capture_app(ac, &apps, &app_ref, include_screenshot, ff).await } {
+            let geoms = kwin::list_window_geometries().await;
+            match list_candidate_apps(ac, &geoms).await {
+                Ok(apps) => match { let ff = params.get("force_full").and_then(|v| v.as_bool()).unwrap_or(false) || params.get("disable_diffing").and_then(|v| v.as_bool()).unwrap_or(false); capture_app(ac, &apps, &geoms, &app_ref, include_screenshot, ff).await } {
                     Ok(v) => json!({"ok": true, "result": v}),
                     Err(e) => {
                         // 附带客户端 resolveExpectedPid 重试匹配短语，同时保证错误信封合法。
@@ -1770,12 +1901,16 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
             }
             Err(e) => fail("action_unavailable", &format!("list_windows: {e}"), false),
         },
-        "application_info" => match list_apps(ac).await {
+        "application_info" => {
+            ensure_atspi_enabled().await;
+            let geoms = kwin::list_window_geometries().await;
+            match list_candidate_apps(ac, &geoms).await {
             Ok(apps) => {
                 let app_ref = params.get("app_ref").cloned().unwrap_or(json!({}));
                 application_info(ac, &apps, &app_ref).await
             }
             Err(e) => fail("action_unavailable", &format!("application_info: {e}"), false),
+            }
         },
         // 只移动指针（绝对坐标，逻辑像素）。供 agent 精确定位/测试使用。
         "move_pointer" => {
@@ -2100,6 +2235,7 @@ fn main() {
                         return;
                     }
                 };
+                ensure_atspi_enabled().await;
                 let _ = handle_conn(stream, ac).await;
             });
         });
@@ -2336,6 +2472,7 @@ mod tests {
                 client: (10.0, 40.0, 500.0, 470.0),
                 minimized: false,
                 focused: true,
+                internal_id: "test-uuid-1".to_string(),
             },
         ];
         let items = build_kwin_windows(&geoms, &[]);
@@ -2348,5 +2485,43 @@ mod tests {
         assert!(window_matches_app_ref(&geoms[0], &json!({"pid": 321}), &[]));
         assert!(!window_matches_app_ref(&geoms[0], &json!({"pid": 999}), &[]));
         assert!(window_matches_app_ref(&geoms[0], &json!({}), &[]));
+        assert!(items[0]["window_id"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn stable_window_id_is_positive_deterministic_and_distinct() {
+        let a1 = stable_window_id("{11111111-2222-3333-4444-555555555555}");
+        let a2 = stable_window_id("{11111111-2222-3333-4444-555555555555}");
+        let b = stable_window_id("{99999999-8888-7777-6666-555555555555}");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert!(a1 > 0 && a1 <= (1i64 << 52));
+        assert!(b > 0 && b <= (1i64 << 52));
+        let g1 = kwin::WindowGeometry {
+            resource_class: "VirtualBox Machine".into(), caption: "VM [running]".into(), pid: 1049592,
+            frame: (0.0, 0.0, 100.0, 100.0), client: (0.0, 0.0, 100.0, 100.0), minimized: false, focused: false,
+            internal_id: "same-uuid".into(),
+        };
+        let g2 = kwin::WindowGeometry { caption: "VM [paused] *".into(), ..g1.clone() };
+        assert_eq!(window_id_for_geom(&g1), window_id_for_geom(&g2));
+    }
+
+    #[test]
+    fn merge_candidate_apps_fills_kwin_only_windows_without_atspi() {
+        let atspi_apps = vec![App { bname: ":1.5".into(), path: "/root".into(), name: "localsend".into(), pid: 2659 }];
+        let geoms = vec![
+            kwin::WindowGeometry { resource_class: "localsend".into(), caption: "LocalSend".into(), pid: 2659, frame: (0.0,0.0,10.0,10.0), client: (0.0,0.0,10.0,10.0), minimized: false, focused: true, internal_id: "w1".into() },
+            kwin::WindowGeometry { resource_class: "xeyes".into(), caption: "xeyes window".into(), pid: 44444, frame: (50.0,60.0,120.0,90.0), client: (50.0,60.0,120.0,90.0), minimized: false, focused: false, internal_id: "w2".into() },
+            kwin::WindowGeometry { resource_class: "xeyes".into(), caption: "second xeyes".into(), pid: 44444, frame: (0.0,0.0,80.0,80.0), client: (0.0,0.0,80.0,80.0), minimized: false, focused: false, internal_id: "w3".into() },
+        ];
+        let merged = merge_candidate_apps(atspi_apps, &geoms);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].bname, ":1.5");
+        assert_eq!(merged[1].pid, 44444);
+        assert!(merged[1].bname.is_empty());
+        assert_eq!(merged[1].name, "xeyes");
+        assert!(find_app(&merged, &json!({"pid": 44444})).is_some());
+        assert!(find_app(&merged, &json!({"name": "xeyes"})).is_some());
+        assert!(find_app(&merged, &json!({"pid": 999999})).is_none());
     }
 }

@@ -1342,3 +1342,54 @@ structuredContent.state_id=s-5  has_image=true
 也可执行 `pi install /opt/helloworld/zcode/scripts/cua/pi-package` 写入 `packages`。安装后新开的 pi 会话（或执行 `/reload`）即可在 codemode 中使用 `cua` 命名空间工具与 `cua` 技能；MCP 方式（第 26.4 节）继续独立可用。
 
 测试命令：聚合入口 `pnpm test:selfhost:cua`（依次运行 `pi-cua` 安全门测试、MCP server 协议测试、`pi-package` 离线契约测试与 Rust helper 线协议契约测试）；其中离线、不触碰桌面的子集可单独用 `pnpm test:selfhost:cua-pi-pkg` / `pnpm test:selfhost:cua-mcp` 运行。CUA 独立 `.mjs` 断言脚本与 SSH 专项一致，经 `package.json` 的 `test:selfhost:*` 运行，不放进 Vitest 用的 `scripts/selfhost-test-files.json`。
+
+## 28. XWayland 与 Qt 应用兼容：AT-SPI 总开关确保、KWin 窗口目标兜底与稳定 window_id（2027-01-02 规格）
+
+### 28.1 实测现象与根因
+
+在 KDE Wayland 桌面用 VirtualBox（Qt X11/XWayland 应用，含管理器与虚拟机窗口）实测：
+
+1. **系统 AT-SPI 总开关为关闭状态**：session bus 上 `org.a11y.Bus`（`/org/a11y/bus`）的 `org.a11y.Status.IsEnabled` 属性默认为 `false`（尽管 dconf/gsettings `org.gnome.desktop.interface toolkit-accessibility` 已为 `true`，KDE 会话不会像 GNOME session 那样去 `Set` 该属性）。此时 Qt5/Qt6 内置的 AT-SPI bridge 不激活、不注册控件树，AT-SPI root 只剩少数自行注册的应用。实测把 `IsEnabled` 设为 `true` 后，**正在运行中的** VirtualBox 管理器、两个 VirtualBoxVM、Telegram 等 Qt 应用立即动态注册到 AT-SPI root（root children 由 2 变为 21），`get_app_state` 随即能拿到完整菜单/工具栏/画布树，元素 bounds 经 KWin `clientGeometry` 校正后与窗口位置精确对齐。
+2. **列表与观察的目标解析数据源不一致（产品缺陷）**：helper 的 `list_applications` 在 AT-SPI 列表之外合并了 KWin 窗口列表，因此把未注册 AT-SPI 的 VirtualBox 窗口 pid 列给了模型；但 `application_info` 与 `capture_app` 只查纯 AT-SPI `list_apps`（且过滤 `childCount <= 0`），导致按列表返回的 pid 调 `get_app_state` 报 `app not found (target app could not be resolved)`。这违背「列出的应用必须可观察」的基本契约，也使纯自绘、无 AT-SPI 的 X11/XWayland 程序（游戏、模拟器、`xeyes` 等）永远无法截图或用坐标点击。
+3. **`window_id` 恒为 `null`**：导致客户端 surface 标识为 `unknown`，且窗口标题含动态文本（如 VirtualBox 运行状态或文档未保存标记）时，按标题匹配窗口的 delta 优化无法稳定命中。
+
+### 28.2 规则与状态所有者
+
+- **状态所有者**：自部署 Rust CUA helper 负责本 helper 会话内 AT-SPI 可用性的确保（仅将 AT-SPI 总开关置为开启，不改动 gsettings/dconf 文件，不碰输入）；KWin 仍是窗口几何与窗口存在性的权威来源，AT-SPI 是无障碍元素树的权威来源。
+- **规则 R1 — 自动确保 AT-SPI `IsEnabled=true`**：
+  - helper 启动时执行一次；并在应用列表与观察入口以 **10 秒节流**检查 session bus 的 `org.a11y.Status.IsEnabled`。
+  - 若为 `false` 则通过标准 `org.freedesktop.DBus.Properties.Set` 设为 `true`，并最多等待 **400ms** 供运行中的 Qt bridge 动态注册；之后刷新一次 AT-SPI 应用列表。
+  - 检查或设置失败仅记录内部降级，不阻断业务（继续走 KWin 窗口目标兜底）。
+- **规则 R2 — 统一候选目标列表（AT-SPI 优先，KWin 窗口兜底）**：
+  - 新增内部统一候选函数：先放 AT-SPI `list_apps`（`childCount > 0`）条目，再按 `pid` 补齐 KWin 普通窗口中尚未出现的 pid（`bname`/`path` 为空字符串表示「仅 KWin 窗口目标，无 AT-SPI 树」）。
+  - `list_applications`、`application_info`、`capture_app` 必须使用同一候选集合进行名称/pid 解析；`list_applications` 对外返回字段与合并语义保持兼容。
+  - `application_info` 对 KWin 兜底目标返回 `{pid, name, bundle_id: null, ...}`；只有候选集合与 KWin 中均不存在时才返回 `element_unavailable`（`message: "app not found (target app could not be resolved)"`，`details.action_sent: false`）。
+- **规则 R3 — 无 AT-SPI 窗口的可观察与可点击**：
+  - `capture_app` 对 `bname` 为空的目标：跳过 AT-SPI 遍历，`elements` 返回 `[]`，窗口标题与 `window.bounds` 取 KWin 对应窗口的 `caption` 与 `clientGeometry`（屏幕逻辑坐标，`coordinate_space: "screen"`、`coordinate_source: "kwin-client-geometry"`），截图裁剪、缩放契约（`pointer` + `frame_pixel_projection_v1`）照常执行。
+  - 对有 AT-SPI 但 `wbounds` 无效（宽高 `<=0`）而 KWin `clientGeometry` 有效的窗口，也用 KWin `clientGeometry` 作为窗口 bounds 基准。
+  - 对纯 KWin 兜底结果，在 `content` 附加说明（提示该窗口未暴露 AT-SPI 控件树，应根据截图使用屏幕逻辑坐标点击或键盘输入）。
+- **规则 R4 — 稳定数字 `window_id`**：
+  - KWin 脚本导出 `w.internalId`（可选第 8 列，解析保持向后兼容 7 列旧格式）。
+  - helper 以 `internalId`（为空时退回 `pid:caption` 键）计算 FNV-1a 64 位哈希，映射到 `1..=2^52` 的正整数，写入 `capture_app.window.window_id` 与 `list_windows` 各项的 `window_id`，保证同一窗口跨标题变化稳定、不同窗口不冲突且符合闭源侧 `> 0` 校验。
+
+### 28.3 验收场景
+
+1. **开关自愈**：将 session bus `org.a11y.Status.IsEnabled` 设为 `false` 后调用 `capture_app`（目标为 Qt 应用 pid），helper 自动恢复 `IsEnabled=true`，并在后续观察中返回非空 AT-SPI 元素树与可用截图。
+2. **VirtualBox 观察与点击**：三个 VirtualBox 窗口 `get_app_state` 均成功，`coordinate_space == "screen"`、`window_id` 为稳定正整数，菜单项 bounds 与窗口客户区左上角吻合；菜单元素点击与 `Escape` 关闭正常。
+3. **纯 X11 无 AT-SPI 窗口（`xeyes`）**：出现在 `list_applications` 中；`application_info` 与 `get_app_state` 均成功，返回窗口截图、`window.bounds` 与 `window_id`，`elements` 为空数组；按截图逻辑坐标点击不报错且不落到其它窗口。
+4. **负例**：对未在桌面存在的 pid（如 `999999`），`capture_app` / `application_info` 返回 `ok:false`、`code: "element_unavailable"`、`action_sent: false`，不崩溃、不误报成功。
+
+### 28.4 追加实测根因：KWin `stackingOrder` 方向与 XWayland 激活抬升（2027-01-02）
+
+在 `xeyes` / `xmessage`（X11/XWayland 纯自绘窗口）重叠场景下复核点击前置激活时发现两个既有 KWin 适配缺陷，一并修复：
+
+1. **`workspace.stackingOrder` 是「从底到顶」，不是「从顶到底」**：
+   - 实测数组末尾才是顶层（桌面 panel `plasmashell` 的非 normalWindow 位于末尾索引，当前活跃 normal 窗口位于靠后索引），而 `list_window_geometries` 原注释误以为是从顶到底，`top_pid_at` 从数组头部找第一个命中点——**找到的是该点最底层窗口而非最上层窗口**，导致坐标点击的 `expected_pid` 遮挡归属判定在多层窗口重叠时出错。
+   - **规则**：`parse_window_geometries` 保持纯解析输入顺序不变；`list_window_geometries` 对外返回前反转列表，明确对外契约始终为「从顶到底」（顶层窗口排 `geoms[0]`）。
+2. **KWin 脚本 `workspace.activeWindow = target` 赋值无效（no-op），`target.active = true` 抛只读异常**：
+   - 在 KWin 6 Wayland 下，脚本内给 `activeWindow` 赋值会被防焦点窃取拦截且立即返回原活跃窗口；实测 `workspace.activateWindow` 不存在（`undefined`），而 `workspace.raiseWindow(target)` 为存在的函数。
+   - 实测行为：`workspace.raiseWindow(target)` 能可靠把窗口抬升到普通窗口层叠最上方（z 序置顶，且 `xeyes` 等 XWayland 窗口同样有效），但对未激活窗口不改变键盘焦点（`t.active` 仍为 false）；而 X11 通道 `xdotool windowactivate <XID>`（本机已安装 `/usr/bin/xdotool`，helper 环境自带 `DISPLAY`/`XAUTHORITY`）能成功激活 XWayland 键盘焦点。
+   - **规则**（`activate_window_by_pid`）：
+     a. 先用 KWin 脚本对目标窗口取消最小化并调用 `workspace.raiseWindow(target)` 抬升层叠；
+     b. 若抬升后 `target.active` 尚不为 true 且环境有 `DISPLAY`，追加非阻塞 `xdotool windowactivate`（XID 来自 `xdotool search --onlyvisible --pid <pid>`）激活 X11/XWayland 键盘焦点；
+     c. 坐标点击在激活抬升后仍以**修正后的顶层优先 `top_pid_at`** 复核目标点归属，复核不通过才 fail-closed 拒绝发送事件（防误点其它窗口）。
