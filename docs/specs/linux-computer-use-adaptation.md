@@ -1393,3 +1393,48 @@ structuredContent.state_id=s-5  has_image=true
      a. 先用 KWin 脚本对目标窗口取消最小化并调用 `workspace.raiseWindow(target)` 抬升层叠；
      b. 若抬升后 `target.active` 尚不为 true 且环境有 `DISPLAY`，追加非阻塞 `xdotool windowactivate`（XID 来自 `xdotool search --onlyvisible --pid <pid>`）激活 X11/XWayland 键盘焦点；
      c. 坐标点击在激活抬升后仍以**修正后的顶层优先 `top_pid_at`** 复核目标点归属，复核不通过才 fail-closed 拒绝发送事件（防误点其它窗口）。
+
+## 29. 面向 VBox 等复杂窗口的操作精度增强：坐标口径对齐、屏幕坐标目标与图片坐标网格（2027-01-02 规格）
+
+### 29.1 背景与痛点（实测确认）
+
+1. **坐标口径两套且插件描述写错**：闭源 `left_click({target:{type:'coordinate', x, y}})` 的 `x, y` 实际语义为 **最近一次带截图观察所返回图像上的像素坐标**（源码 `projectFramePixelToPointer`：`screen = pointer.x + (x + 0.5) * (pointer.width / deliveredWidth)`，要求整数且 `0 <= x < imageWidth`）。pi-package 此前描述误写为「屏幕逻辑坐标」，且返回的 `s.elements[i].bounds` 又是屏幕逻辑坐标；而 `act_batch` 的 `point` 也是屏幕逻辑坐标，模型极易混用导致点偏或越界。
+2. **换算信息缺失**：`get_app_state` 的 `structuredContent` 只有 `elements`/`treeText`/`image`（base64），没有窗口屏幕矩形 `windowBounds` 与图片像素尺寸 `imageWidth/imageHeight`，模型在脚本内做坐标换算需自行解析 PNG 头，容易出错。
+3. **客户机纯视觉定位缺标尺**：VirtualBox 客户机内部在宿主机 AT-SPI 里只是一块 `canvas`（无内部控件树），且 1864px 宽窗口截图被缩略到 1280px 宽，纯肉眼估像素坐标误差约 ±10～20px，缺直观读数手段。
+4. **AT-SPI 噪音与瞬时 `window_id` 回退**：Qt 应用大量 `filler` 容器与空列表项增加树长度与 D-Bus 读取开销；KWin 脚本偶发超时返回空 `geoms` 时 `window_id` 曾瞬时回落为 `null`。
+
+### 29.2 规则与接口契约
+
+- **规则 R1 — 坐标口径明确与三态目标支持**（仅改 pi-package `cua.ts`，不改官方 runtime）：
+  - `left_click` 的 `target` 支持三种形式并在 description 中明确区分：
+    1. `{type:"element", index}`：按最近一次观察的元素索引点击；
+    2. `{type:"coordinate", x, y}`：`x, y` 为**最近一次带截图 `get_app_state` 返回图片上的像素坐标**（整数，范围 `0..imageWidth-1`、`0..imageHeight-1`）；未显式指定 `strategy` 时默认注入 `strategy: "event"`（纯坐标注入，避免命中重叠 filler 的 AT-SPI 动作）；
+    3. `{type:"screen_coordinate", x, y}`：插件扩展形式，`x, y` 为**屏幕逻辑坐标**（可直接取 `bounds` 中心）；插件根据该 `app_ref.pid`（无 pid 时取最近一次）最近一次带图观察的 `windowBounds` 与 `imageWidth/imageHeight` 换算为 `coordinate` 后调用官方 `left_click`；无可用截图帧或缺少窗口几何时返回 `ok:false, actionSent:false`（不抛异常、不发送输入）。
+  - 屏幕坐标 `(sx, sy)` → 图片像素 `(ix, iy)` 公式：`ix = round((sx - wx) * imageWidth / ww)`，`iy = round((sy - wy) * imageHeight / wh)`，并 clamp 到图片有效范围内；`overlay_grid` 绘制网格前后图像尺寸不变，因此网格图上的读数直接传给 `coordinate` 无需换算。
+- **规则 R2 — 观察与动作返回补齐几何字段**：
+  - `get_app_state` 的 `structuredContent` 新增 `windowBounds`（4 元素屏幕逻辑矩形，取 `window.bounds` 或主 frame 元素 bounds，缺失为 `null`）、`imageWidth`、`imageHeight`（整数像素，无截图时为 `null`）。
+  - `windowBounds/imageWidth/imageHeight` 同时用于插件内部的 `screen_coordinate` 缓存换算；插件 `CUA_NAMESPACE.instructions` 同步写清坐标规则。
+- **规则 R3 — 纯图片叠加的坐标网格 `overlay_grid`**：
+  - `get_app_state` 新增可选参数 `overlay_grid: boolean`（默认 `false`）。插件在调用官方 runtime 前将其从参数中剥离（官方 schema 为 strict，不可透传）。
+  - 为 `true` 且返回了 PNG 截图时，由插件用纯 Node（`zlib` + 纯 JS PNG 解码/编码，无第三方依赖）在**返回给模型的图像数据上**绘制：50px 浅线、100px 主线（半透明），并沿上边缘与左边缘标注 **图片像素坐标数字**（5×7 点阵字放大 2 倍、黑底黄字确保明暗背景可读）。**绝不向真实桌面或屏幕画任何内容**。
+  - 网格叠加后 `imageWidth/imageHeight` 与原图完全一致，`treeText` 末尾附一行简短说明提示网格数字即图片像素坐标。非 PNG 或解码失败时降级返回原图并附说明，不让观察失败。
+- **规则 R4 — AT-SPI 树降噪与 window_id 韧性**：
+  - Rust helper `walk` 遇到 `role` 为 `filler` 的节点时：跳过动作/extents/value 的第二波查询且不将其加入 `elements`/`lines`，仍以相同 `depth` 递归遍历其子节点（压平纯布局占位层，不改变有效控件的相对顺序；不改动 `list item` 等有语义角色）。
+  - `capture_app` 的 `window.window_id` 在 KWin 几何短暂获取不到（`kwin_geom == None`）时，回退为基于 pid 的稳定哈希 `stable_window_id("pid:<pid>")` 而非 `null`，保证同一应用窗口身份不抖动。
+
+### 29.3 验收场景
+
+1. **网格纯函数测试**：合成 RGBA PNG 经解码/编码往返尺寸与像素正确；叠加网格后 PNG 尺寸不变、像素中心区域含网格线/标签像素。
+2. **离线插件契约测试**：`get_app_state` 传 `overlay_grid` 时官方 runtime 收到的参数不含 `overlay_grid`；`screen_coordinate` 正确换算为 `coordinate` 且默认 `strategy="event"`；无截图缓存时 `screen_coordinate` 返回 `ok:false` 不抛异常。
+3. **真实 VirtualBox 验收**：
+   - 管理器 `get_app_state` 树中不再出现 `filler` 行，窗口矩形与 `imageWidth/imageHeight` 返回正确；
+   - 开启 `overlay_grid:true` 观察客户机 Windows11 窗口，返回图像含清晰网格与坐标标签，按网格读数执行安全的客户机视觉点击（如桌面右键菜单打开→Esc 关闭）落点准确。
+
+### 29.4 实机验收结果（2027-01-02 实测）
+
+1. **离线测试**：`scripts/test/selfhost-cua-pi-package.mjs` 扩展验证通过：`overlay_grid` 不透传给官方 `get_app_state`、返回 `windowBounds/imageWidth/imageHeight` 准确、网格前后图片尺寸不变、`screen_coordinate` 换算为 `coordinate` 且默认 `strategy="event"`、无缓存帧时不派发点击并返回 `ok:false`。
+2. **生产实机验收**：
+   - 生产 helper 从 `/usr/local/bin/cua-linux-helper` 运行新二进制（PID `1603049`）；VirtualBox 管理器 AT-SPI 树 `filler` 数量由原来十余个降为 **0**（总元素 75→64），`window_id` 稳定非空。
+   - 管理器 `screen_coordinate`：以屏幕逻辑坐标 `(461, 232)`（`帮助(H)` bounds 中心）点击成功弹出帮助菜单，读到 `内容(C)...`、`在线文档(O)...` 等菜单项，按 Esc 后元素数回到 64。
+   - 客户机视觉网格定位：对 Windows11 客户机（窗口 `1864×1020` 屏幕矩形、图片 `1280×700`）开启 `overlay_grid:true` 返回无损 PNG，网格与像素坐标标签清晰可读；读取图片像素坐标 `(22, 666)` 用 `left_click` `coordinate`（默认 `strategy="event"`）点击，Windows11 **开始菜单成功弹出**，随后 `press_key Escape` 干净关闭，客户机桌面与 cmd 窗口完全恢复原状。
+   - 经验边界（已写入 `skills/cua/SKILL.md` 第 7 条）：VirtualBox 未聚焦窗口的第一次坐标点击常被「聚焦虚拟机窗口」消费；宿主全局快捷键（如 `Alt+F2`）会被宿主机拦截。另注：官方 runtime 内部 `ActionSettler` 定时器带 `unref()`，在缺少其它活跃句柄的裸独立脚本里顶层 `await` 可能触发 Node `unsettled top-level await`（退出码 13）；pi 主进程常驻 TUI/网络句柄，不受影响。

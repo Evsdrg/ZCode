@@ -351,6 +351,25 @@ async fn walk(
         return;
     }
 
+    // 纯布局占位层 filler 不进入 elements/lines（Qt 应用常成堆出现且无独立操作语义），
+    // 跳过第二波 actions/extents 查询并以相同 depth 递归子节点，压平容器层减少树噪音。
+    if lower == "filler" {
+        if depth >= DEFAULT_DEPTH {
+            return;
+        }
+        if let Some(Ok(kids)) = timed(ap.get_children()).await {
+            for k in kids {
+                let kn = k.name().map(|x| x.to_string()).unwrap_or_default();
+                let kp = k.path().to_string();
+                if kn.is_empty() {
+                    continue;
+                }
+                Box::pin(walk(conn, &kn, &kp, depth, owner_pid, win_bounds, offset, ctx)).await;
+            }
+        }
+        return;
+    }
+
     let name = name_r.and_then(|r| r.ok()).unwrap_or_default();
     // 第二波并行读取 actions / extents / value（保留剪枝提前返回，隐藏子树不触发本波）。
     let (actions, ext, value) = tokio::join!(
@@ -744,7 +763,7 @@ async fn capture_app(
             "bounds": corrected_wbounds,
             "window_id": match kwin_geom {
                 Some(g) => json!(window_id_for_geom(g)),
-                None => Value::Null,
+                None => json!(stable_window_id(&format!("pid:{}", a.pid))),
             }
         },
         "elements": ctx.elements,

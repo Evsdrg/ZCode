@@ -18,6 +18,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { drawGridOnImage, probeImageSize, screenToImagePoint } from "./image-grid.mjs";
+
+const lastFrameCacheByPid = new Map();
+let lastFrameCacheAny: { windowBounds: number[]; imageWidth: number; imageHeight: number } | null = null;
 
 const SERVER_JS = process.env.ZCODE_NODE_REPL_SERVER_JS ||
   "/opt/ZCode/resources/glm/packages/node-repl-host/dist/mcp/server.js";
@@ -33,7 +37,9 @@ const CUA_NAMESPACE = {
   instructions:
     "适用于 codemode 脚本内编排桌面操作。返回值均为对象（含 ok 字段；失败不抛异常，含退出快捷键安全拦截）。\n" +
     "典型流程：get_app_state({app_ref:{pid}}) → 从 s.elements（字段 index/role/title/value/bounds/editable/pressable）用 JS filter/find 选元素 → left_click({target:{type:'element',index}})。\n" +
-    "动作工具默认自动回传动作后紧凑状态（s.treeText / s.elements / s.effectEvidence），无需每步再单独 get_app_state；确定的操作串优先用 act_batch（可传 app_ref 先聚焦窗口）。\n" +
+    "坐标规则（极易混淆，严格区分）：① 优先用元素 index 点击；② left_click 的 target={type:'coordinate',x,y} 中 x,y 是【最近一次带截图 get_app_state 返回图片上的像素坐标】（整数，范围 0..imageWidth-1 / 0..imageHeight-1），不是屏幕逻辑坐标；③ 若要按屏幕逻辑坐标（如元素 bounds 中心）点击，用插件专用的 {type:'screen_coordinate',x,y}（会自动换算成图片坐标）。\n" +
+    "对无 AT-SPI 树的目标（如 VirtualBox 虚拟机客户机画面）：get_app_state({app_ref:{pid}, overlay_grid:true}) 返回的图片上叠加了图片像素坐标网格，可用 image(s.image) 看图后直接按网格读数用 coordinate 点击；网格只画在返回图片上，不在真实桌面显示。\n" +
+    "动作工具默认自动回传动作后紧凑状态（s.treeText / s.elements / s.effectEvidence），无需每步再单独 get_app_state；确定的操作串优先用 act_batch（可传 app_ref 先聚焦窗口，注意 act_batch 的 point 是屏幕逻辑坐标）。\n" +
     "截图通过 s.image 返回，需要模型看图时在脚本内调用 image(s.image)（不要 JSON.stringify s.image，base64 很大）。\n" +
     "用户物理键鼠会抢占并中止 agent 操作（返回 user_takeover），此时应立即停止批量点击并交还控制权，不要盲目重放已部分发送的 act_batch。",
 };
@@ -60,6 +66,9 @@ const StateResultSchema = Type.Object({
   elements: Type.Array(ElementItem),
   treeText: Type.String(),
   image: Type.Union([ImageBlock, Type.Null()]),
+  windowBounds: Type.Union([Type.Array(Type.Number()), Type.Null()]),
+  imageWidth: Type.Union([Type.Number(), Type.Null()]),
+  imageHeight: Type.Union([Type.Number(), Type.Null()]),
 });
 
 const ActionResultSchema = Type.Object({
@@ -209,21 +218,43 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     });
   }
 
-  function toStateResult(res: any) {
+  async function toStateResult(res: any) {
     const textBlocks = (res?.content ?? []).filter((b: any) => b.type === "text" && typeof b.text === "string").map((b: any) => b.text);
     const sc = res?.structuredContent ?? {};
     const cleanTexts = textBlocks.filter((t: string) => !t.trim().startsWith('{"image_ref"'));
     const treeText = cleanTexts.join("\n").slice(0, 14000);
     const err = parseErrorText(textBlocks);
+    const elements = compactElements(sc.elements);
+    const rawWb = sc.window?.bounds;
+    let windowBounds: number[] | null = (Array.isArray(rawWb) && rawWb.length >= 4 && rawWb.every((n: any) => typeof n === "number"))
+      ? rawWb.slice(0, 4)
+      : null;
+    if (!windowBounds) {
+      const frame = elements.find((e) => /^(frame|window)$/i.test(e.role) && e.bounds[2] > 0);
+      if (frame) windowBounds = frame.bounds;
+    }
+    const image = parseImageBlock(res);
+    const imgSize = await probeImageSize(image);
+    const imageWidth = imgSize?.width ?? null;
+    const imageHeight = imgSize?.height ?? null;
+    if (windowBounds && imageWidth && imageHeight) {
+      const info = { windowBounds, imageWidth, imageHeight };
+      lastFrameCacheAny = info;
+      const pid = Number(sc?.app?.pid);
+      if (Number.isFinite(pid) && pid > 0) lastFrameCacheByPid.set(pid, info);
+    }
     return {
       ok: !res?.isError && !err,
       snapshotMode: sc.snapshot_mode || sc.snapshotMode || "full",
       stateId: sc.state_id ?? null,
       windowTitle: sc.window?.title ?? null,
-      elementCount: Array.isArray(sc.elements) ? sc.elements.length : 0,
-      elements: compactElements(sc.elements),
+      elementCount: elements.length,
+      elements,
       treeText: err ? `${err}\n${treeText}` : treeText,
-      image: parseImageBlock(res),
+      image,
+      windowBounds,
+      imageWidth,
+      imageHeight,
     };
   }
 
@@ -282,18 +313,27 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     ...common,
     name: "cua__get_app_state",
     label: "CUA get_app_state",
-    description: "观察目标应用窗口：返回 s.elements（结构化元素数组）、s.treeText（可读树摘要）与 s.image（截图块，用 image(s.image) 展示给模型）。支持增量快照（无变化时 treeText 极短）。",
+    description: "观察目标应用窗口：返回 s.elements（结构化元素数组）、s.treeText（可读树摘要）、s.image（截图块，用 image(s.image) 展示给模型）、s.windowBounds（窗口屏幕矩形）与 s.imageWidth/imageHeight（图片像素宽高）。传 overlay_grid:true 可在返回图片上叠加像素坐标网格标尺（仅叠在图片上，不在桌面显示），方便给无控件树的客户机画面精准读坐标。支持增量快照。",
     promptGuidelines: [ORCHESTRATION_GUIDELINE],
     parameters: Type.Object({
       app_ref: Type.Object({}, { description: "目标应用标识，如 {pid: 12345}" }),
       include_screenshot: Type.Optional(Type.Boolean({ description: "是否附带窗口截图，默认 true" })),
       disable_diffing: Type.Optional(Type.Boolean({ description: "强制全量树，默认 false" })),
+      overlay_grid: Type.Optional(Type.Boolean({ description: "仅在返回给模型的截图上叠加图片像素坐标网格（不在真实桌面显示），默认 false" })),
     }),
     outputSchema: StateResultSchema,
     async execute(_id, params: any, _signal, _onUpdate, ctx) {
-      const args = { include_screenshot: true, ...params };
+      const { overlay_grid, ...restParams } = params;
+      const args = { include_screenshot: true, ...restParams };
       const res = await runOfficial("get_app_state", args, ctxOf(ctx));
-      const sc = toStateResult(res);
+      const sc = await toStateResult(res);
+      if (overlay_grid && sc.image) {
+        const g = await drawGridOnImage(sc.image);
+        if (g.image) sc.image = g.image;
+        if (g.gridApplied) {
+          sc.treeText += `\n[overlay_grid] 网格数字为图片像素坐标（图片 ${sc.imageWidth}x${sc.imageHeight}），可直接作为 left_click 的 target:{type:'coordinate',x,y}。`;
+        }
+      }
       return { content: [{ type: "text" as const, text: sc.treeText }, ...(sc.image ? [sc.image] : [])], details: { ok: sc.ok, elementCount: sc.elementCount }, structuredContent: sc, ...(res?.isError ? { isError: true } : {}) };
     },
   });
@@ -302,9 +342,9 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     ...common,
     name: "cua__left_click",
     label: "CUA left_click",
-    description: "点击元素（target={type:'element',index}）或屏幕逻辑坐标（target={type:'coordinate',x,y}）。默认自动回传紧凑复观察。",
+    description: "点击元素或坐标。target 三种形式：① {type:'element',index}（有控件树的元素优先用此项）；② {type:'coordinate',x,y}：x,y 为【最近一次带截图 get_app_state 返回图片上的像素坐标】（整数，0..imageWidth-1 / 0..imageHeight-1；若开了 overlay_grid 可直接读网格数字），默认 strategy='event' 纯坐标注入；③ {type:'screen_coordinate',x,y}：【屏幕逻辑坐标】（如按元素 bounds 中心计算时使用），插件自动按最近截图几何换算成图片像素坐标再点击。默认自动回传紧凑复观察。",
     parameters: Type.Object({
-      target: Type.Object({}, { description: "元素目标或坐标目标" }),
+      target: Type.Object({}, { description: "元素目标或坐标目标（coordinate 用图片像素坐标；screen_coordinate 用屏幕逻辑坐标）" }),
       app_ref: Type.Optional(Type.Object({})),
       modifiers: Type.Optional(Type.String()),
       strategy: Type.Optional(Type.String()),
@@ -312,7 +352,24 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     }),
     outputSchema: ActionResultSchema,
     async execute(_id, params: any, _signal, _onUpdate, ctx) {
-      const pf = preflightStep("left_click", params);
+      const pfParams: any = { ...params };
+      const t = params.target;
+      if (t && t.type === "screen_coordinate") {
+        const pid = params.app_ref?.pid;
+        const cached = (typeof pid === "number" ? lastFrameCacheByPid.get(pid) : undefined) || lastFrameCacheAny;
+        const pt = cached
+          ? screenToImagePoint(t.x, t.y, cached.windowBounds, cached.imageWidth, cached.imageHeight)
+          : null;
+        if (!pt) {
+          const sc = { ok: false, actionSent: false, message: "screen_coordinate 需要先调用带截图的 get_app_state({include_screenshot:true}) 以获取窗口矩形与图片尺寸缓存（当前无可用缓存帧，未发送点击）。", image: null };
+          return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };
+        }
+        pfParams.target = { type: "coordinate", x: pt.x, y: pt.y };
+      }
+      if (pfParams.target && pfParams.target.type === "coordinate" && pfParams.strategy === undefined) {
+        pfParams.strategy = "event";
+      }
+      const pf = preflightStep("left_click", pfParams);
       if (pf.refused) {
         const sc = { ok: false, actionSent: false, message: pf.refused.texts.join("\n"), image: null };
         return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };

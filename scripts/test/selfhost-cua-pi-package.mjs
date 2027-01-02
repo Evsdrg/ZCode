@@ -25,7 +25,10 @@ assert.deepEqual(pkgJson.pi.extensions, ["./extensions/cua.ts"]);
 assert(pkgJson.pi.skills?.includes("./skills"));
 assert(fs.existsSync(path.join(repoRoot, "scripts/cua/pi-package/skills/cua/SKILL.md")));
 
+import { createRequire } from "node:module";
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cua-pi-pkg-test-"));
+fs.copyFileSync(path.join(repoRoot, "scripts/cua/pi-package/extensions/image-grid.mjs"), path.join(tmpDir, "image-grid.mjs"));
 const stubPath = path.join(tmpDir, "typebox-stub.mjs");
 fs.writeFileSync(stubPath, `
 export const Type = {
@@ -121,7 +124,94 @@ try {
   m2.handlers.get("session_start")();
   assert(!m2.active.includes("codemode"));
 
-  console.log("PASS: CUA pi-package offline contract (schemas, codemode auto-activation toggle, preflight non-throw, error isolation, shutdown)");
+  // 场景 C：网格纯函数与 screen_coordinate / overlay_grid 契约（使用假官方 runtime 记录入参）
+  {
+    const req = createRequire("/opt/ZCode/resources/glm/packages/node-repl-host/package.json");
+    const sharp = req("sharp");
+    const rawPng = await sharp({ create: { width: 400, height: 300, channels: 4, background: { r: 30, g: 80, b: 150, alpha: 1 } } }).png().toBuffer();
+    const gridMod = await import(pathToFileURL(path.join(repoRoot, "scripts/cua/pi-package/extensions/image-grid.mjs")).href);
+
+    // 1. 网格叠加后尺寸严格不变
+    const g = await gridMod.drawGridOnImage({ type: "image", data: rawPng.toString("base64"), mimeType: "image/png" });
+    assert.equal(g.gridApplied, true, "sharp should apply grid");
+    assert.equal(g.width, 400);
+    assert.equal(g.height, 300);
+    const gMeta = await sharp(Buffer.from(g.image.data, "base64")).metadata();
+    assert.equal(gMeta.width, 400);
+    assert.equal(gMeta.height, 300);
+    const sConverted = gridMod.screenToImagePoint(500, 500, [100, 200, 800, 600], 400, 300);
+    assert(sConverted && sConverted.x >= 198 && sConverted.x <= 201 && sConverted.y >= 148 && sConverted.y <= 151);
+
+    // 2. 假官方 runtime：记录 get_app_state / left_click 实际入参
+    const fakeServerPath = path.join(tmpDir, "fake-server.mjs");
+    const fakePngB64 = JSON.stringify(rawPng.toString("base64"));
+    fs.writeFileSync(fakeServerPath, `
+      export function captureComputerUseRuntimeFromEnvironment() {
+        globalThis.__fakeCuaCalls = [];
+        return {
+          async execute({ toolName, arguments: args }) {
+            globalThis.__fakeCuaCalls.push({ toolName, args: JSON.parse(JSON.stringify(args)) });
+            if (toolName === "get_app_state") {
+              return {
+                content: [
+                  { type: "text", text: "app: pid=4242 window" },
+                  { type: "image", data: ${fakePngB64}, mimeType: "image/png" }
+                ],
+                structuredContent: {
+                  snapshot_mode: "full", state_id: "fake-s1",
+                  app: { pid: 4242, name: "FakeVM" },
+                  window: { title: "Fake VM Window", bounds: [100, 200, 800, 600] },
+                  elements: [{ index: 0, role: "frame", title: "Fake VM Window", bounds: [100, 200, 800, 600], enabled: true, editable: false, pressable: false, focused: true }]
+                }
+              };
+            }
+            return {
+              content: [{ type: "text", text: JSON.stringify({ action_sent: true, dispatch_status: "accepted", strategy_used: "event" }) }]
+            };
+          },
+          async dispose() {}
+        };
+      }
+    `);
+    const prevSrv = process.env.ZCODE_NODE_REPL_SERVER_JS;
+    process.env.ZCODE_NODE_REPL_SERVER_JS = fakeServerPath;
+    try {
+      const mod2 = await import(pathToFileURL(localTs).href + `?t=${Date.now()}-c`);
+      const m3 = makePiMock();
+      await mod2.default(m3.pi);
+
+      // 3a. 无缓存帧时 screen_coordinate 不调用官方 runtime，直接返回 ok:false
+      const beforeCalls = (globalThis.__fakeCuaCalls || []).length;
+      const noCache = await m3.tools.get("cua__left_click").execute("c0", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 500, y: 500 } }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(noCache.structuredContent.ok, false);
+      assert.equal((globalThis.__fakeCuaCalls || []).length, beforeCalls, "screen_coordinate without frame must not dispatch click");
+
+      // 3b. overlay_grid:true 不透传给官方 get_app_state，且返回窗口矩形与图片尺寸
+      const st = await m3.tools.get("cua__get_app_state").execute("c1", { app_ref: { pid: 4242 }, overlay_grid: true }, undefined, undefined, { cwd: tmpDir });
+      const stCall = globalThis.__fakeCuaCalls.find((c) => c.toolName === "get_app_state");
+      assert(stCall && !("overlay_grid" in stCall.args), `overlay_grid must not leak to official args: ${JSON.stringify(stCall)}`);
+      assert.deepEqual(st.structuredContent.windowBounds, [100, 200, 800, 600]);
+      assert.equal(st.structuredContent.imageWidth, 400);
+      assert.equal(st.structuredContent.imageHeight, 300);
+      assert.equal(st.structuredContent.image.mimeType, "image/png");
+      assert(st.structuredContent.treeText.includes("[overlay_grid]"));
+
+      // 3c. screen_coordinate 换算为 coordinate 并默认 strategy='event'
+      const clickR = await m3.tools.get("cua__left_click").execute("c2", { app_ref: { pid: 4242 }, target: { type: "screen_coordinate", x: 500, y: 500 } }, undefined, undefined, { cwd: tmpDir });
+      assert.equal(clickR.structuredContent.ok, true);
+      const lcCall = [...globalThis.__fakeCuaCalls].reverse().find((c) => c.toolName === "left_click");
+      assert.equal(lcCall.args.target.type, "coordinate");
+      assert.deepEqual(lcCall.args.target, { type: "coordinate", x: sConverted.x, y: sConverted.y });
+      assert.equal(lcCall.args.strategy, "event");
+
+      await m3.handlers.get("session_shutdown")();
+    } finally {
+      if (prevSrv === undefined) delete process.env.ZCODE_NODE_REPL_SERVER_JS; else process.env.ZCODE_NODE_REPL_SERVER_JS = prevSrv;
+      delete globalThis.__fakeCuaCalls;
+    }
+  }
+
+  console.log("PASS: CUA pi-package offline contract (schemas, codemode auto-activation toggle, preflight non-throw, error isolation, overlay_grid & screen_coordinate, shutdown)");
 } finally {
   if (prevServerJs === undefined) delete process.env.ZCODE_NODE_REPL_SERVER_JS; else process.env.ZCODE_NODE_REPL_SERVER_JS = prevServerJs;
   if (prevSocket === undefined) delete process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET; else process.env.ZCODE_CUA_PERMISSION_BROKER_SOCKET = prevSocket;
