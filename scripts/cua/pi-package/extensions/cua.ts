@@ -38,7 +38,9 @@ const CUA_NAMESPACE = {
     "适用于 codemode 脚本内编排桌面操作。返回值均为对象（含 ok 字段；失败不抛异常，含退出快捷键安全拦截）。\n" +
     "典型流程：get_app_state({app_ref:{pid}}) → 从 s.elements（字段 index/role/title/value/bounds/editable/pressable）用 JS filter/find 选元素 → left_click({target:{type:'element',index}})。\n" +
     "坐标规则（极易混淆，严格区分）：① 优先用元素 index 点击；② left_click 的 target={type:'coordinate',x,y} 中 x,y 是【最近一次带截图 get_app_state 返回图片上的像素坐标】（整数，范围 0..imageWidth-1 / 0..imageHeight-1），不是屏幕逻辑坐标；③ 若要按屏幕逻辑坐标（如元素 bounds 中心）点击，用插件专用的 {type:'screen_coordinate',x,y}（会自动换算成图片坐标）。\n" +
-    "对无 AT-SPI 树的目标（如 VirtualBox 虚拟机客户机画面）：get_app_state({app_ref:{pid}, overlay_grid:true}) 返回的图片上叠加了图片像素坐标网格，可用 image(s.image) 看图后直接按网格读数用 coordinate 点击；网格只画在返回图片上，不在真实桌面显示。\n" +
+    "对无 AT-SPI 树的目标（如 VirtualBox 虚拟机客户机画面或 Electron 应用）：get_app_state({app_ref:{pid}, overlay_grid:true}) 返回的图片上叠加了图片像素坐标网格，可用 image(s.image) 看图后直接按网格读数用 coordinate 点击；网格只画在返回图片上，不在真实桌面显示。\n" +
+    "list_apps 的 hasVisibleWindow=false 表示缩在系统托盘/隐藏进程（无可见窗口坐标），多窗口同类应用看 windowTitle 区分。\n" +
+    "菜单与树边界：点顶部菜单栏只选 role='menu'、bounds 非零且与窗口顶部 y 对齐的项（避开 [0,0,0,0] 未展开子项）；GTK/wxWidgets 菜单（如 KiCad）按 Escape 可能关不掉，优先点下拉框外的窗口空白区关闭；Electron 应用（如 VS Code、Winc）若树只有 0~2 个节点，直接走截图+overlay_grid 或快捷键，不要反复重读树找索引。\n" +
     "动作工具默认自动回传动作后紧凑状态（s.treeText / s.elements / s.effectEvidence），无需每步再单独 get_app_state；确定的操作串优先用 act_batch（可传 app_ref 先聚焦窗口，注意 act_batch 的 point 是屏幕逻辑坐标）。\n" +
     "截图通过 s.image 返回，需要模型看图时在脚本内调用 image(s.image)（不要 JSON.stringify s.image，base64 很大）。\n" +
     "用户物理键鼠会抢占并中止 agent 操作（返回 user_takeover），此时应立即停止批量点击并交还控制权，不要盲目重放已部分发送的 act_batch。",
@@ -296,7 +298,7 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     ...common,
     name: "cua__list_apps",
     label: "CUA list_apps",
-    description: "列出当前运行的应用（返回 apps 数组，含 pid/name/active 等）。",
+    description: "列出当前运行的应用（返回 apps 数组，含 pid/name/active，以及插件补充的 hasVisibleWindow（false 表示缩在系统托盘或隐藏）和 windowTitle）。",
     parameters: Type.Object({}),
     outputSchema: Type.Object({ ok: Type.Boolean(), apps: Type.Array(Type.Any()) }),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
@@ -304,8 +306,32 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
       const txt = (res?.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
       let apps: any[] = [];
       try { const a = JSON.parse(txt); if (Array.isArray(a)) apps = a; } catch { /* ignore */ }
-      const sc = { ok: !res?.isError, apps };
-      return { content: [{ type: "text" as const, text: JSON.stringify(apps.map((a: any) => ({ pid: a.pid, name: a.name }))) }], details: sc, structuredContent: sc, ...(res?.isError ? { isError: true } : {}) };
+      // 合并 helper 直连的窗口可见性信息（官方 list_apps 只透传 pid/name 等少数字段，会丢掉托盘标识与窗口标题）。
+      const visMap = new Map<number, { hasVisibleWindow: boolean; windowTitle: string | null; active: boolean }>();
+      try {
+        const hr = await callHelperSocket("list_applications", {}, 3000);
+        const arr = Array.isArray(hr?.result) ? hr.result : [];
+        for (const it of arr) {
+          if (typeof it?.pid === "number") {
+            visMap.set(it.pid, {
+              hasVisibleWindow: it.has_visible_window !== false,
+              windowTitle: typeof it.window_title === "string" && it.window_title.length > 0 ? it.window_title : null,
+              active: Boolean(it.active),
+            });
+          }
+        }
+      } catch { /* helper socket 不可用时默认 hasVisibleWindow=true，不影响官方 list_apps */ }
+      const enriched = apps.map((a: any) => {
+        const v = typeof a?.pid === "number" ? visMap.get(a.pid) : undefined;
+        return {
+          ...a,
+          hasVisibleWindow: v ? v.hasVisibleWindow : true,
+          windowTitle: v ? v.windowTitle : null,
+          ...(v ? { active: v.active } : {}),
+        };
+      });
+      const sc = { ok: !res?.isError, apps: enriched };
+      return { content: [{ type: "text" as const, text: JSON.stringify(enriched.map((a: any) => ({ pid: a.pid, name: a.name, hasVisibleWindow: a.hasVisibleWindow, windowTitle: a.windowTitle }))) }], details: sc, structuredContent: sc, ...(res?.isError ? { isError: true } : {}) };
     },
   });
 
@@ -342,7 +368,7 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
     ...common,
     name: "cua__left_click",
     label: "CUA left_click",
-    description: "点击元素或坐标。target 三种形式：① {type:'element',index}（有控件树的元素优先用此项）；② {type:'coordinate',x,y}：x,y 为【最近一次带截图 get_app_state 返回图片上的像素坐标】（整数，0..imageWidth-1 / 0..imageHeight-1；若开了 overlay_grid 可直接读网格数字），默认 strategy='event' 纯坐标注入；③ {type:'screen_coordinate',x,y}：【屏幕逻辑坐标】（如按元素 bounds 中心计算时使用），插件自动按最近截图几何换算成图片像素坐标再点击。默认自动回传紧凑复观察。",
+    description: "点击元素或坐标。target 三种形式：① {type:'element',index}（有控件树的元素优先用此项）；② {type:'coordinate',x,y}：x,y 为【最近一次带截图 get_app_state 返回图片上的像素坐标】（整数，0..imageWidth-1 / 0..imageHeight-1；若开了 overlay_grid 可直接读网格数字），默认 strategy='event' 纯坐标注入；③ {type:'screen_coordinate',x,y}：【屏幕逻辑坐标】（如按元素 bounds 中心计算时使用），插件自动按最近截图几何换算成图片像素坐标再点击；坐标超出目标窗口矩形时 fail-closed 拒绝（不发送点击）。默认自动回传紧凑复观察。",
     parameters: Type.Object({
       target: Type.Object({}, { description: "元素目标或坐标目标（coordinate 用图片像素坐标；screen_coordinate 用屏幕逻辑坐标）" }),
       app_ref: Type.Optional(Type.Object({})),
@@ -361,7 +387,10 @@ export default async function cuaPlugin(pi: ExtensionAPI) {
           ? screenToImagePoint(t.x, t.y, cached.windowBounds, cached.imageWidth, cached.imageHeight)
           : null;
         if (!pt) {
-          const sc = { ok: false, actionSent: false, message: "screen_coordinate 需要先调用带截图的 get_app_state({include_screenshot:true}) 以获取窗口矩形与图片尺寸缓存（当前无可用缓存帧，未发送点击）。", image: null };
+          const msg = cached
+            ? `screen_coordinate 坐标 (${t.x}, ${t.y}) 不在目标窗口矩形 [${cached.windowBounds.join(", ")}] 内（或对应元素 bounds 为 [0,0,0,0] 隐藏子项），已拒绝点击且未发送任何鼠标事件。请确认所选元素 bounds 非零可见，或改用 overlay_grid 图片像素坐标点击。`
+            : "screen_coordinate 需要先调用带截图的 get_app_state({include_screenshot:true}) 以获取窗口矩形与图片尺寸缓存（当前无可用缓存帧，未发送点击）。";
+          const sc = { ok: false, actionSent: false, message: msg, image: null };
           return { content: [{ type: "text" as const, text: sc.message }], details: sc, structuredContent: sc, isError: true };
         }
         pfParams.target = { type: "coordinate", x: pt.x, y: pt.y };

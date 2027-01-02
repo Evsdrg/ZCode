@@ -15,6 +15,7 @@
 // 由 capture_app 填入每个 element 的 native 字段，供 element_* 动作方法反查对象。
 
 mod kwin;
+mod kwin_bridge;
 mod portal;
 mod snapdiff;
 mod takeover;
@@ -1861,16 +1862,28 @@ async fn dispatch(method: &str, params: &Value, ac: &AccessibilityConnection) ->
                     let active = geoms.iter().any(|w| w.pid == g.pid && w.focused);
                     arr.push(json!({
                         "name": name, "bundle_id": Value::Null, "pid": g.pid,
-                        "active": active, "aumid": Value::Null
+                        "active": active, "aumid": Value::Null,
+                        "has_visible_window": true, "window_title": g.caption
                     }));
                 }
                 for a in &apps {
                     if seen_pids.contains(&a.pid) {
                         continue;
                     }
+                    // 非 KWin normalWindow 的 AT-SPI 应用（如 Plasma 桌面/panel、托盘进程）：
+                    // 用 AT-SPI 自身窗口 extents 判断是否有真实可见窗口（排除 0x0 与 1x1 隐藏占位窗）。
+                    let mut vis = false;
+                    let mut wt = Value::Null;
+                    if let Ok((t, b)) = tokio::time::timeout(Duration::from_millis(120), find_window(ac.connection(), a)).await {
+                        let w = b.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let h = b.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        vis = w >= 32.0 && h >= 32.0;
+                        if vis { wt = t; }
+                    }
                     arr.push(json!({
                         "name": a.name, "bundle_id": Value::Null, "pid": a.pid,
-                        "active": false, "aumid": Value::Null
+                        "active": false, "aumid": Value::Null,
+                        "has_visible_window": vis, "window_title": wt
                     }));
                 }
                 json!({"ok": true, "result": arr})
@@ -2170,6 +2183,15 @@ fn png_raster_size(png: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn main() {
+    // 在拉起任何其它线程前屏蔽 SIGTERM/SIGINT，使后续所有线程继承屏蔽掩码，
+    // 由专用 sigwait 线程统一接收信号并清理常驻 KWin 脚本后退出（POSIX sigwait 安全范式）。
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
     takeover::start_evdev_monitor();
     let args: Vec<String> = std::env::args().collect();
     let mut socket_path = String::new();
@@ -2219,6 +2241,20 @@ fn main() {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     eprintln!("cua-linux-helper listening on {socket_path}");
+    kwin_bridge::init();
+    std::thread::spawn(|| {
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            let mut sig: libc::c_int = 0;
+            if libc::sigwait(&set, &mut sig) == 0 {
+                kwin_bridge::unload_bridge_now();
+                std::process::exit(0);
+            }
+        }
+    });
 
     // 每连接一个线程 + 独立 current-thread runtime + 独立 a11y 连接：
     // 单线程串行 accept 会被一个长连接阻塞（node-repl-host 可能开多条连接），

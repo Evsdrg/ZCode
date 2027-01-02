@@ -1438,3 +1438,58 @@ structuredContent.state_id=s-5  has_image=true
    - 管理器 `screen_coordinate`：以屏幕逻辑坐标 `(461, 232)`（`帮助(H)` bounds 中心）点击成功弹出帮助菜单，读到 `内容(C)...`、`在线文档(O)...` 等菜单项，按 Esc 后元素数回到 64。
    - 客户机视觉网格定位：对 Windows11 客户机（窗口 `1864×1020` 屏幕矩形、图片 `1280×700`）开启 `overlay_grid:true` 返回无损 PNG，网格与像素坐标标签清晰可读；读取图片像素坐标 `(22, 666)` 用 `left_click` `coordinate`（默认 `strategy="event"`）点击，Windows11 **开始菜单成功弹出**，随后 `press_key Escape` 干净关闭，客户机桌面与 cmd 窗口完全恢复原状。
    - 经验边界（已写入 `skills/cua/SKILL.md` 第 7 条）：VirtualBox 未聚焦窗口的第一次坐标点击常被「聚焦虚拟机窗口」消费；宿主全局快捷键（如 `Alt+F2`）会被宿主机拦截。另注：官方 runtime 内部 `ActionSettler` 定时器带 `unref()`，在缺少其它活跃句柄的裸独立脚本里顶层 `await` 可能触发 Node `unsettled top-level await`（退出码 13）；pi 主进程常驻 TUI/网络句柄，不受影响。
+
+## 30. 桌面多应用实测问题修复：KWin 几何毫秒级缓存、坐标越界 fail-closed 与边界提示（2027-01-02 规格）
+
+### 30.1 背景（9 个真实应用全量实测结论）
+
+对桌面上的 Winc（Electron）、VS Code（Electron）、KiCad（wxWidgets）、VirtualBox 管理器与 2 台客户机、Telegram（Qt6 Wayland 托盘）、LocalSend（Flutter `--hidden` 托盘）、plasmashell 全量实测后确认：
+
+1. **KWin 几何查询贴着 500ms 超时悬崖**：`run_script_sync` 每次调用重新 spawn `journalctl --user -f` 并等待其连接就绪，实测 `journalctl` 冷启动就绪需 322～500ms（而 3 次 `gdbus` 合计仅约 24ms），导致 `list_windows`/`application_info`/`capture_app` 耗时 350～500ms；官方 runtime `resolveTargetAppDisplay` 调用 `application_info` 的超时恰为 500ms，存在高负载随机超时风险。
+2. **`screen_coordinate` 越界静默 clamp 引发误点**：KiCad 顶部菜单栏项角色为 `menu`（`bounds=[700,246,70,31]`），下拉菜单内隐藏同名项 `bounds=[0,0,0,0]`。模型误选隐藏项后屏幕坐标 `(0,0)` 被 `screenToImagePoint` clamp 到图片左上角 `(0,0)`，换算回屏幕落在窗口左上角 `(364,246)`（`文件 (F)` 菜单处），实际点开了错误的菜单。
+3. **菜单/Electron/托盘边界提示不足**：
+   - KiCad 下拉菜单打开后 `press_key` `Escape`（带/不带 `app_ref`）均无法关闭菜单；点击下拉框外的空白状态栏/面板区域可立即干净关闭。
+   - Electron 应用（VS Code 树仅 2 个元素、Winc 为 0 个）运行中切换 AT-SPI `IsEnabled` 无法开启渲染进程树（仍可用截图+坐标/快捷键，`ctrl+shift+p` 与 Esc 均正常）。
+   - `list_apps` 混入托盘进程（Telegram、LocalSend），未标识是否有可见窗口，且 `list_apps` 官方输出不含窗口标题，多窗口同类应用难区分。
+
+### 30.2 规则与接口契约
+
+- **规则 R1 — KWin D-Bus bridge 与常驻几何缓存**：
+  - helper 启动时（除非 `ZCODE_CUA_KWIN_BRIDGE_DISABLE=1`）在**独立后台线程 + 独立 current_thread tokio runtime** 启动 `zbus` session bus 服务：接口 `org.zcode.CuaKwinBridge`，路径 `/org/zcode/CuaKwinBridge`，总线名默认 `org.zcode.CuaKwinBridge`（可用环境变量 `ZCODE_CUA_KWIN_BRIDGE_BUS` 覆盖以隔离测试实例）。
+  - 接口方法：`set_geometries(json: String)`（宏映射为 `SetGeometries`）、`report_result(marker: String, lines_json: String)`（映射为 `ReportResult`）、`ping() -> String`（映射为 `Ping`）。
+  - 常驻 KWin 脚本（路径 `$XDG_RUNTIME_DIR/zcode-cua-kwin-bridge[-suffix].js`，`pluginName` 固定且按总线名后缀区分）：
+    - 通过 `loadScript(path, pluginName)` 幂等加载（先 `unloadScript(pluginName)` 清理同名旧脚本），`start()` 启动。
+    - 监听 `workspace.windowAdded/windowRemoved/windowActivated/currentDesktopChanged/screensChanged` 及每个窗口的 `frameGeometryChanged/clientGeometryChanged/captionChanged/minimizedChanged/activeChanged`（全部用 `typeof` 检查后连接），信号回调仅置 `dirty = true`。
+    - 常驻 50ms `QTimer` 存于**脚本全局作用域变量**（防止 QJSEngine GC 回收无引用定时器）：当 `dirty` 为 true 或距上次推送 ≥1000ms 时执行 `push()`。
+    - `push()` 按 `workspace.stackingOrder` **倒序**（输出顺序即**从顶到底**，与 `list_windows` 约定一致）收集 `w.normalWindow` 窗口，字段顺序为 `[resourceClass, caption, pid, fx, fy, fw, fh, cx, cy, cw, ch, minimized01, active01, internalId]`，经 `JSON.stringify` 后通过 `callDBus` 推送给 `SetGeometries`。
+  - `list_window_geometries()` 热路径直接读进程内 `RwLock` 缓存（`last_update` 3 秒内新鲜即返回克隆，空桌面空列表同样算新鲜）；过期时等待最多 350ms，仍过期则限流重载脚本（10s 内最多一次）再等 400ms；全部失败回退旧 `journalctl` 路径并 `reverse()` 为从顶到底。
+  - 一次性 KWin 脚本（`activate_window_at` 等）在 bridge 可用时改用 IIFE 局部 `function print(s)` 捕获行并调用 `ReportResult(marker, JSON.stringify(lines))` 回传，不走 `journalctl`；加载时显式传 `pluginName`（`zcode_once_*`），结束时 `unloadScript(pluginName)` 卸载（旧代码 `unloadScript` 传数字 id 存在参数类型不符无法卸载隐患，一并修正）；超时 600ms 或 bridge 不可用回退旧 `journalctl` 实现。
+  - helper 收到 `SIGTERM`/`SIGINT` 时通过专用信号等待线程调用 `unloadScript(pluginName)` 卸载常驻脚本后退出，不在 KWin 里残留后台脚本。
+
+- **规则 R2 — `screen_coordinate` 越界 fail-closed**：
+  - `screenToImagePoint(sx, sy, winBounds, imgW, imgH)`：当 `sx` 不在 `[winBounds[0], winBounds[0]+winBounds[2]]` 或 `sy` 不在 `[winBounds[1], winBounds[1]+winBounds[3]]` 内时返回 `null`（仅对窗口内点保留像素舍入范围保护），绝不把窗口外坐标 clamp 到边缘像素。
+  - 插件 `left_click` 收到 `screen_coordinate` 时：无缓存帧返回 `ok:false, actionSent:false`；有缓存但坐标超出窗口矩形返回明确的越界拒绝消息（`ok:false, actionSent:false`，`isError:true`），**绝不调用官方 runtime 派发点击**。
+
+- **规则 R3 — 可见窗口标识与边界经验入技能说明**：
+  - helper `list_applications` 输出项新增 `has_visible_window`（KWin 可见几何窗口为 `true`，AT-SPI-only 托盘/隐藏进程为 `false`）与 `window_title`（KWin 项为窗口 caption，其余 `null`）。
+  - 插件 `cua__list_apps` 合并官方 `list_apps` 与 helper `list_applications`（通过 `callHelperSocket` 直连，失败降级为 `hasVisibleWindow: true` 不影响原功能），每项输出 `{pid, name, active, hasVisibleWindow, windowTitle, ...原字段}`。
+  - `SKILL.md` 与 `CUA_NAMESPACE.instructions` 增加简明规则：`hasVisibleWindow:false` 为托盘/隐藏进程（无可见窗口坐标）；GTK/wxWidgets 菜单 Esc 关不掉时点击下拉框外窗口空白区关闭，点顶部菜单栏只选 `bounds` 非零且与窗口顶部 `y` 对齐的 `menu` 角色项；Electron 应用树只有 0–2 个节点时直接用截图+`overlay_grid`+快捷键操作，不重试找索引。
+
+### 30.3 验收场景
+
+1. **性能与正确性**：`list_windows`/`application_info` 热路径延迟从 350–500ms 降至 <10ms（实测目标 <5ms）；连续与动态变化（新开/移动/关闭窗口后 1.5s 内）几何缓存与实际 KWin 窗口一致，从顶到底顺序正确。
+2. **零误触**：`screen_coordinate` 传入 `(0,0)`（在窗口外）及隐藏子项 `bounds` 中心时返回 `ok:false` 且不产生鼠标点击，光标坐标不变。
+3. **隔离测试不干扰生产**：契约测试使用独立 `ZCODE_CUA_KWIN_BRIDGE_BUS`，测试 helper 结束后 KWin 内不残留对应 `pluginName` 脚本。
+4. **托盘标识**：真实桌面 `cua__list_apps` 对 Telegram/LocalSend 返回 `hasVisibleWindow: false`，对 VS Code/Winc/KiCad/VBox 返回 `true` 并附真实 `windowTitle`。
+
+### 30.4 实机验收结果（2027-01-02 实测）
+
+1. **性能**：生产 helper 平滑更新后（生产 server 未重启）：
+   - `list_windows` 热查询 socket 往返 **6.2～7.0ms**（修复前 307～500ms）；
+   - `application_info` socket 往返 **4.9～5.6ms**（修复前 350～501ms，不再逼近官方 500ms 超时）；
+   - 契约测试隔离实例热路径 `list_windows`×2 + `application_info` 整批（含建连认证）实测 **24～31ms**。
+2. **动态缓存新鲜度**：用临时 `xmessage` 窗口实测——已映射窗口进入缓存额外等待 **31ms**，窗口移动后新几何缓存收敛 **30ms**（信号驱动防抖推送），关闭窗口最迟 **~1.06s** 收敛（受 1s 心跳保底上界约束）。
+3. **越界 fail-closed**：对 KiCad（窗口矩形 `[364, 246, 1248, 648]`）传 `screen_coordinate` `(0,0)` 与 `(-20,9999)`，两次均返回 `ok:false, actionSent:false` 及明确拒绝说明，测试前后光标位置均为 `(349, 885)` **完全未动**，KiCad 未弹出任何菜单。
+4. **可见窗口标识**：真实桌面 `cua__list_apps` 返回 VS Code/Winc/KiCad/VBox×3 及 `plasmashell`（`桌面 @ QRect(...)`）`hasVisibleWindow: true` 且带正确 `windowTitle`；Telegram 与 LocalSend（托盘）`hasVisibleWindow: false`。
+5. **脚本清理**：helper 收到 SIGTERM 时正确卸载常驻 KWin 脚本并删除 `/run/user/1000/zcode_cua_kwin_bridge.js`（新 helper 启动后立即重建）；契约测试使用独立总线名并在清理时同步 `unloadScript`，不残留 KWin 测试脚本。
+6. **门禁**：`cargo test --offline --release` 30 项通过；`pnpm test:selfhost:cua` 四组全部通过；`pnpm typecheck` exit 0；`pnpm architecture:check --changed` 0 violations；`pnpm lint` 0 error（540 既有 warning）。

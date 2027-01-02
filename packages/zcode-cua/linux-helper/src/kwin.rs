@@ -170,6 +170,10 @@ fn run_script_sync(script: &str, marker: &str) -> Vec<String> {
 }
 
 async fn run_script_collect(script: &str, marker: &str) -> Vec<String> {
+    // 优先走 D-Bus ReportResult 回传（约 20~40ms）；bridge 未启用或超时回退旧 journalctl 路径。
+    if let Some(lines) = crate::kwin_bridge::run_once_script(script, marker).await {
+        return lines;
+    }
     let script = script.to_string();
     let marker = marker.to_string();
     tokio::task::spawn_blocking(move || run_script_sync(&script, &marker))
@@ -192,6 +196,14 @@ fn new_marker(tag: &str) -> String {
 /// 读取所有 KWin 顶层普通窗口的真实几何。非 KWin 环境返回空 Vec。
 /// 返回顺序为【从顶到底】（注意 KWin workspace.stackingOrder 原生顺序是从底到顶，这里反转后再返回）。
 pub async fn list_window_geometries() -> Vec<WindowGeometry> {
+    if let Some(geoms) = crate::kwin_bridge::list_geometries().await {
+        // bridge 脚本已按「从顶到底」顺序推送，直接返回。
+        return geoms;
+    }
+    list_window_geometries_journalctl().await
+}
+
+async fn list_window_geometries_journalctl() -> Vec<WindowGeometry> {
     let marker = new_marker("GEOM");
     let script = format!(
         r#"var ws = workspace.stackingOrder;

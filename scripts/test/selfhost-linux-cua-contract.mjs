@@ -11,7 +11,7 @@
  * 用法：node scripts/test/selfhost-linux-cua-contract.mjs [helper-binary-path]
  * 默认 binary：packages/zcode-cua/linux-helper/target/release/cua-linux-helper
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -50,9 +50,21 @@ async function main() {
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
   const socketPath = path.join(tmpDir, "broker.sock");
 
+  // 独立测试 D-Bus bridge 名与 pluginName，绝不与生产常驻 KWin 几何桥冲突
+  const bridgeBus = `org.zcode.CuaKwinBridge.test${process.pid}`;
+  const bridgeBusSuffix = bridgeBus.replace(/[^a-zA-Z0-9]/g, "_");
+  const bridgePluginName = `zcode_cua_kwin_bridge_${bridgeBusSuffix}`;
+  const cleanupBridgeScript = () => {
+    try {
+      spawnSync("gdbus", ["call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting",
+        "--method", "org.kde.kwin.Scripting.unloadScript", bridgePluginName], { stdio: "ignore", timeout: 5000 });
+      fs.rmSync(path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 1000}`, `${bridgePluginName}.js`), { force: true });
+    } catch {}
+  };
   const child = spawn(binary, ["--socket", socketPath], {
     env: {
       ...process.env,
+      ZCODE_CUA_KWIN_BRIDGE_BUS: bridgeBus,
       HOME: homeDir,
       XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 1000}`,
       DBUS_SESSION_BUS_ADDRESS:
@@ -70,6 +82,7 @@ async function main() {
   });
 
   const cleanup = () => {
+    cleanupBridgeScript();
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
@@ -249,6 +262,8 @@ async function main() {
 
     // 4c. 只读列表结构契约
     assert(Array.isArray(byId[3].result), `list_applications result must be array`);
+    assert(byId[3].result.every((a) => typeof a.has_visible_window === "boolean"),
+      `list_applications items must carry boolean has_visible_window, got ${JSON.stringify(byId[3].result).slice(0, 300)}`);
     assert(byId[4].result && Array.isArray(byId[4].result.items) && Array.isArray(byId[4].result.windows),
       `list_windows result must contain items/windows arrays`);
     assert(byId[2].result && typeof byId[2].result.screen_recording === "string",
@@ -275,6 +290,25 @@ async function main() {
             `application_info failed for listed live pid=${a.pid} (${a.name}): ${JSON.stringify(rep)}`);
         }
       });
+    }
+    // 4e. KWin 常驻几何缓存性能与一致性契约（连续热查询不得再走 journalctl 冷启动）
+    {
+      const t0 = Date.now();
+      const warm = await runSession([
+        { id: 0, method: "authenticate", params: { clientApiVersion: 3 } },
+        { id: 1, method: "list_windows", params: {} },
+        { id: 2, method: "list_windows", params: {} },
+        { id: 3, method: "application_info", params: { app_ref: { pid: process.pid } } },
+      ], { timeoutMs: 5000 });
+      const warmMs = Date.now() - t0;
+      assert(warm[1].reply.ok === true && warm[2].reply.ok === true,
+        `warm list_windows failed: ${JSON.stringify(warm.map((w) => w.reply.ok))}`);
+      assert(warmMs < 300, `warm KWin cache queries took ${warmMs}ms (expected <300ms for whole batch, cache hit should be ~ms)`);
+      // 两次连续 list_windows 窗口集合一致（来自同一缓存/实时心跳，无空列表抖动）
+      const count1 = warm[1].reply.result.items.length;
+      const count2 = warm[2].reply.result.items.length;
+      assert(count1 === count2, `warm list_windows count jitter: ${count1} vs ${count2}`);
+      console.log(`PASS 4e: KWin bridge warm list_windows x2 + application_info batch ${warmMs}ms, window count=${count2}`);
     }
     console.log("PASS 4: 全部客户端 wire 方法与 act_batch 契约验证通过（press_key/type_text/*_to_app/act_batch 均已实现且参数错误零事件发出）");
     console.log("ALL CONTRACT CHECKS PASSED");

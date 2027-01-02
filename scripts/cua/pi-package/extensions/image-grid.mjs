@@ -110,16 +110,18 @@ export async function drawGridOnImage(imageBlock) {
 }
 
 /**
- * 屏幕逻辑坐标 (sx, sy) → 图片像素坐标（整数，clamp 到 [0, imgW-1] / [0, imgH-1]）。
+ * 屏幕逻辑坐标 (sx, sy) → 图片像素坐标（整数）。
  * 与官方 projectFramePixelToPointer 的逆运算一致：screen = pointer.x + (x + 0.5) * (pointer.width / deliveredW)。
- * 入参无效时返回 null。
+ * 入参无效、或坐标超出目标窗口矩形（含 [0,0,0,0] 隐藏元素）时返回 null，绝不把窗口外坐标静默 clamp 到边缘。
  */
 export function screenToImagePoint(sx, sy, winBounds, imgW, imgH) {
   if (!Array.isArray(winBounds) || winBounds.length < 4 || typeof imgW !== "number" || typeof imgH !== "number") return null;
   if (winBounds[2] <= 0 || winBounds[3] <= 0 || imgW <= 0 || imgH <= 0) return null;
   if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
-  const x = Math.round((sx - winBounds[0]) * imgW / winBounds[2] - 0.5);
-  const y = Math.round((sy - winBounds[1]) * imgH / winBounds[3] - 0.5);
+  const [wx, wy, ww, wh] = winBounds;
+  if (sx < wx || sx > wx + ww || sy < wy || sy > wy + wh) return null;
+  const x = Math.round((sx - wx) * imgW / ww - 0.5);
+  const y = Math.round((sy - wy) * imgH / wh - 0.5);
   return {
     x: Math.max(0, Math.min(Math.floor(imgW) - 1, x)),
     y: Math.max(0, Math.min(Math.floor(imgH) - 1, y)),
